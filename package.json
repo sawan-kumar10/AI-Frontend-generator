@@ -1,0 +1,13 @@
+{
+  "name": "ai-module-generator-web",
+  "version": "1.0.0",
+  "description": "Web frontend for the AI Module Generator Stage 1+2 prototype",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "multer": "^1.4.5-lts.1"
+  }
+}

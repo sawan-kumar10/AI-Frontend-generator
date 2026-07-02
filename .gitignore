@@ -1,0 +1,15 @@
+node_modules/
+uploads/
+outputs/
+.env
+
+# Runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+*.db.bak.*
+__pycache__/
+*.pyc
+
+# OS / editor cruft
+.DS_Store
