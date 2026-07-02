@@ -35,7 +35,16 @@ from stage1_ingest.context_builder import build_context
 from stage2_planner.requirement_planner import plan_module
 from stage3_coverage.coverage_agent import assess_coverage
 from stage4_html_generator import generate_html_preview
+from stage4_jsx_generator import generate_jsx_preview
 from stage4_generator.code_generator import generate_module
+
+# Which Stage-4 preview mode to run: "jsx" (design-system React component, default)
+# or "html" (self-contained static HTML). Set MODGEN_GENERATOR to override.
+GENERATOR_MODE = os.environ.get("MODGEN_GENERATOR", "jsx").strip().lower()
+
+# Preview statuses that mean "a previewable artifact exists → go straight to
+# deliver" (no build/validate loop). Covers both Stage-4 preview modes.
+PREVIEW_STATUSES = ("html_generated", "html_fallback", "jsx_generated", "jsx_fallback")
 from stage5_validator.validator import run_validations
 from delivery.deliver import deliver_module
 from orchestrator.state import PipelineState
@@ -216,30 +225,41 @@ def gate_node(state: PipelineState) -> dict:
 
 
 def generate_node(state: PipelineState) -> dict:
-    """Stage 4 — HTML Preview Generator (MVP).
+    """Stage 4 — preview generator (MVP).
 
-    Calls an LLM to produce a self-contained preview/index.html for the
-    planned module. This is the primary MVP path — no workspace, no OpenHands.
+    Produces a previewable artifact for the planned module without a workspace
+    or OpenHands. Two modes (chosen by MODGEN_GENERATOR):
+      • "jsx"  — a design-system-faithful React component + build-free harness.
+      • "html" — a self-contained static HTML page.
     The full code-gen path (code_generator.py) is preserved for Phase B.
     """
     bundle = context_bundle_from_dict(state["context_bundle"])
     spec = module_spec_from_dict(state["module_spec"])
     coverage = coverage_report_from_dict(state["coverage_report"])
 
-    result = generate_html_preview(
-        spec, coverage, bundle,
-        out_dir=state["out_dir"],
-        provider=state.get("llm_provider", "auto"),
-        openai_model=state.get("openai_model", "gpt-4o"),
-        clarification=state.get("clarification") or {},
-    )
+    if GENERATOR_MODE == "html":
+        result = generate_html_preview(
+            spec, coverage, bundle,
+            out_dir=state["out_dir"],
+            provider=state.get("llm_provider", "auto"),
+            openai_model=state.get("openai_model", "gpt-4o"),
+            clarification=state.get("clarification") or {},
+        )
+    else:
+        result = generate_jsx_preview(
+            spec, coverage, bundle,
+            out_dir=state["out_dir"],
+            design_system_path=state.get("design_system_path"),
+            provider=state.get("llm_provider", "auto"),
+            openai_model=state.get("openai_model", "gpt-4o"),
+            clarification=state.get("clarification") or {},
+        )
 
-    html_statuses = ("html_generated", "html_fallback")
-    status_val = "done" if result["status"] in html_statuses else "error"
+    status_val = "done" if result["status"] in PREVIEW_STATUSES else "error"
 
     # Snapshot this generation as version 1 in the per-job history.
     log_lines = list(result["log"])
-    if result["status"] in html_statuses:
+    if result["status"] in PREVIEW_STATUSES:
         try:
             run_id = os.path.basename(state["out_dir"])
             entry = record_generation(state["out_dir"], run_id,
@@ -267,12 +287,12 @@ def validate_node(state: PipelineState) -> dict:
     gen = state.get("generation", {})
     gen_status = gen.get("status", "")
 
-    # MVP path: HTML was generated — no build/lint to run.
-    if gen_status in ("html_generated", "html_fallback"):
+    # MVP path: a preview (HTML or JSX) was generated — no build/lint to run.
+    if gen_status in PREVIEW_STATUSES:
         return {
             "current_stage": "deliver",
             "status": "validated",
-            "log": _log(state, f"[stage5] HTML preview ready — skipping build validation."),
+            "log": _log(state, f"[stage5] preview ready — skipping build validation."),
         }
 
     # Phase B path: full workspace code was generated.
@@ -312,7 +332,7 @@ def deliver_node(state: PipelineState) -> dict:
     gen = state.get("generation", {})
     gen_status = gen.get("status", "")
 
-    if gen_status in ("html_generated", "html_fallback"):
+    if gen_status in PREVIEW_STATUSES:
         preview_path = gen.get("preview_path", "")
         result = {
             "file_count": 1,
@@ -320,13 +340,14 @@ def deliver_node(state: PipelineState) -> dict:
             "patch_path": None,
             "pr": None,
             "preview_html_path": preview_path,
+            "jsx_path": gen.get("jsx_path"),
         }
         _persist(state, "delivery.json", result)
         return {
             "delivery": result,
             "current_stage": "done",
             "status": "done",
-            "log": _log(state, f"[deliver] HTML preview ready at {preview_path}"),
+            "log": _log(state, f"[deliver] preview ready at {preview_path}"),
         }
 
     # Phase B: workspace diff → ZIP / PR.
@@ -360,8 +381,8 @@ def route_after_gate(state: PipelineState) -> str:
 
 def route_after_validate(state: PipelineState) -> str:
     gen = state.get("generation") or {}
-    # MVP HTML path: go straight to deliver, no retry loop.
-    if gen.get("status") in ("html_generated", "html_fallback"):
+    # MVP preview path (HTML or JSX): go straight to deliver, no retry loop.
+    if gen.get("status") in PREVIEW_STATUSES:
         return "deliver"
     report = state.get("validation_report") or {}
     # nothing was generated (skipped/error) -> stop cleanly

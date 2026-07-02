@@ -55,14 +55,31 @@ function serveStatic(req, res) {
 }
 
 const OUTPUT_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.jsx': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
   '.zip': 'application/zip',
   '.patch': 'text/plain; charset=utf-8',
-  '.html': 'text/html; charset=utf-8',
   '.log': 'text/plain; charset=utf-8',
 };
-// html is rendered inline (preview iframe); everything else downloads.
-const OUTPUT_INLINE = new Set(['.html']);
+// Preview sub-resources (css/js/fonts/images) must render inline with the right
+// MIME so the browser actually applies them. Only true artifacts download.
+const OUTPUT_DOWNLOAD = new Set(['.zip', '.patch']);
 
 function serveOutputFile(req, res) {
   // /outputs/<runId>/<path...>
@@ -80,7 +97,7 @@ function serveOutputFile(req, res) {
     }
     const ext = path.extname(filePath);
     const headers = { 'Content-Type': OUTPUT_MIME[ext] || 'application/octet-stream' };
-    if (!OUTPUT_INLINE.has(ext)) {
+    if (OUTPUT_DOWNLOAD.has(ext)) {
       headers['Content-Disposition'] = `attachment; filename="${path.basename(filePath)}"`;
     }
     res.writeHead(200, headers);

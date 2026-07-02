@@ -45,6 +45,11 @@ from schemas.loaders import (
     context_bundle_from_dict, module_spec_from_dict, coverage_report_from_dict,
 )
 from stage4_html_generator import generate_html_preview
+from stage4_jsx_generator import generate_jsx_preview
+
+# Keep in sync with orchestrator/graph.py.
+GENERATOR_MODE = os.environ.get("MODGEN_GENERATOR", "jsx").strip().lower()
+PREVIEW_STATUSES = ("html_generated", "html_fallback", "jsx_generated", "jsx_fallback")
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUTS = BASE_DIR / "outputs"
@@ -173,16 +178,28 @@ class JobManager:
             out_dir = values["out_dir"]
             run_id = os.path.basename(out_dir)
 
-            result = generate_html_preview(
-                spec, coverage, bundle,
-                out_dir=out_dir,
-                provider=values.get("llm_provider", "auto"),
-                openai_model=values.get("openai_model", "gpt-4o"),
-                clarification=values.get("clarification") or {},
-                feedback=feedback or None,
-                variation=not bool(feedback),
-            )
-            if result["status"] in ("html_generated", "html_fallback"):
+            if GENERATOR_MODE == "html":
+                result = generate_html_preview(
+                    spec, coverage, bundle,
+                    out_dir=out_dir,
+                    provider=values.get("llm_provider", "auto"),
+                    openai_model=values.get("openai_model", "gpt-4o"),
+                    clarification=values.get("clarification") or {},
+                    feedback=feedback or None,
+                    variation=not bool(feedback),
+                )
+            else:
+                result = generate_jsx_preview(
+                    spec, coverage, bundle,
+                    out_dir=out_dir,
+                    design_system_path=values.get("design_system_path"),
+                    provider=values.get("llm_provider", "auto"),
+                    openai_model=values.get("openai_model", "gpt-4o"),
+                    clarification=values.get("clarification") or {},
+                    feedback=feedback or None,
+                    variation=not bool(feedback),
+                )
+            if result["status"] in PREVIEW_STATUSES:
                 entry = record_generation(out_dir, run_id, meta={
                     "source": "regenerate",
                     "feedback": feedback or "",
@@ -211,7 +228,7 @@ class JobManager:
             raise RuntimeError("job is still processing")
         values = self.values(job_id)
         gen = values.get("generation") or {}
-        if gen.get("status") not in ("html_generated", "html_fallback"):
+        if gen.get("status") not in PREVIEW_STATUSES:
             raise RuntimeError("nothing generated yet to regenerate")
         threading.Thread(target=self._regenerate_worker,
                          args=(job_id, feedback), daemon=True).start()
@@ -248,7 +265,7 @@ class JobManager:
         gen = artifacts.get("generation") or {}
         preview_url = None
         generations = []
-        if gen.get("status") in ("html_generated", "html_fallback"):
+        if gen.get("status") in PREVIEW_STATUSES:
             preview_url = f"/outputs/{run_id}/preview/index.html"
         if not job.get("running"):
             generations = list_generations(job.get("out_dir", ""))
@@ -284,9 +301,9 @@ class JobManager:
         gen = values.get("generation") or {}
         run_id = os.path.basename(job.get("out_dir", "")) or job_id
 
-        # MVP path: HTML preview was generated — serve it immediately as a
-        # static file, no dev server needed.
-        if gen.get("status") in ("html_generated", "html_fallback"):
+        # MVP path: a preview (HTML or JSX harness) was generated — serve it
+        # immediately as a static file, no dev server needed.
+        if gen.get("status") in PREVIEW_STATUSES:
             preview_url = f"/outputs/{run_id}/preview/index.html"
             info = {"status": "html_preview", "url": preview_url,
                     "route": preview_url,
