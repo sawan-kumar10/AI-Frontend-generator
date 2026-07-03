@@ -28,6 +28,10 @@ sys.path.append(str(Path(__file__).resolve().parents[0]))
 from schemas.models import ModuleSpec, CoverageReport, ContextBundle, VERDICT_DIRECT, VERDICT_ADAPTER
 from http_util import post_json
 from llm import resolve_stage, call_openai_responses, StageLLM
+from section_tags import build_patch_block, apply_partial_merge, section_tag_instructions
+from vision_edit import vision_prompt_block, flatten_for_openai, flatten_for_anthropic
+from api_field_contract import build_api_ui_contract_block
+from token_usage import record_anthropic_response
 from component_kit import COMPONENT_KIT_CSS, component_cheatsheet
 from app_shell import APP_SHELL_CSS, wrap_in_shell, resolve_active_group
 
@@ -63,7 +67,21 @@ def _resolve_llm(provider: str, openai_model: str, stage: str = "generator"):
 
 
 def _call_anthropic(system: str, user: str, api_key: str, model: str,
-                    temperature: float = 0.7) -> str:
+                    temperature: float = 0.7, stage: str = "generator",
+                    vision_images: Optional[List[tuple]] = None) -> str:
+    import time
+    t0 = time.monotonic()
+    if vision_images:
+        content: List[dict] = []
+        for mt, b64 in vision_images:
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": mt, "data": b64},
+            })
+        content.append({"type": "text", "text": user})
+        messages = [{"role": "user", "content": content}]
+    else:
+        messages = [{"role": "user", "content": user}]
     data = post_json(
         "https://api.anthropic.com/v1/messages",
         {
@@ -71,7 +89,7 @@ def _call_anthropic(system: str, user: str, api_key: str, model: str,
             "max_tokens": 16384,
             "temperature": temperature,
             "system": system,
-            "messages": [{"role": "user", "content": user}],
+            "messages": messages,
         },
         headers={
             "x-api-key": api_key,
@@ -80,11 +98,17 @@ def _call_anthropic(system: str, user: str, api_key: str, model: str,
         },
         timeout=180,
     )
+    if stage:
+        record_anthropic_response(stage, model, data, int((time.monotonic() - t0) * 1000))
     return data["content"][0]["text"]
 
 
 def _call_llm(system: str, user: str, provider_name: str, model: str, api_key: str,
-              cfg: Optional[StageLLM] = None, temperature: float = 0.7) -> str:
+              cfg: Optional[StageLLM] = None, temperature: float = 0.7,
+              stage: str = "generator",
+              images: Optional[List[str]] = None,
+              image_types: Optional[List[str]] = None,
+              vision_images: Optional[List[tuple]] = None) -> str:
     """Dispatch to the right provider.
 
     Anthropic keeps the chat endpoint (temperature honoured). OpenAI goes through
@@ -92,7 +116,8 @@ def _call_llm(system: str, user: str, provider_name: str, model: str, api_key: s
     ignored by GPT-5 reasoning models, so we don't send it).
     """
     if provider_name == "anthropic":
-        return _call_anthropic(system, user, api_key, model, temperature)
+        return _call_anthropic(system, user, api_key, model, temperature, stage=stage,
+                               vision_images=vision_images)
     return call_openai_responses(
         system, user, api_key,
         model=model,
@@ -100,6 +125,9 @@ def _call_llm(system: str, user: str, provider_name: str, model: str, api_key: s
         verbosity=cfg.verbosity if cfg else None,
         max_output_tokens=cfg.max_output_tokens if cfg else 16384,
         timeout=cfg.timeout if cfg else 240,
+        stage=stage,
+        images=images,
+        image_types=image_types,
     )
 
 
@@ -160,6 +188,9 @@ Content rules:
   • Vanilla JS only for interactions (row click → populate detail panel, tab
     switching, client-side filtering) — operating on the already-present rows.
     Inline SVG for icons, colored via tokens.
+  • Wrap EVERY spec section in stable HTML comment markers using its `id`:
+    <!-- SECTION: <section-id> --> ... <!-- END SECTION: <section-id> -->
+    Wrap page header/toolbar in <!-- SECTION: page-chrome --> if needed.
 
 Output: a single complete HTML document starting with <!doctype html>. The
 document body is what matters — a <head> with tokens+kit will be injected/merged
@@ -207,8 +238,8 @@ def _component_sources_block(bundle: ContextBundle, max_total: int = 26000) -> s
     return "\n".join(parts)
 
 
-def _clarification_block(clar: Dict[str, Any]) -> str:
-    if not clar:
+def _clarification_block(clar: Dict[str, Any], api_faithful: bool = False) -> str:
+    if not clar and not api_faithful:
         return ""
     api_mode = clar.get("api_mode") or "mock"
     depth = clar.get("functional_depth") or "functional"
@@ -217,17 +248,22 @@ def _clarification_block(clar: Dict[str, Any]) -> str:
     rules = (clar.get("module_rules") or "").strip()
 
     lines = ["HUMAN CLARIFICATIONS (obey these exactly):"]
+    if api_faithful:
+        lines.append(
+            "- API-FAITHFUL MODE: every visible column/input MUST use field names from "
+            "the API contract below. Mock rows must use those exact keys."
+        )
+    elif api_mode == "live":
+        lines.append("- Data will be wired to real backend endpoints; present data as if it "
+                     "loads from those endpoints (still use realistic sample rows for the preview).")
+    else:
+        lines.append("- Use mock/placeholder data for now (no real API calls expected).")
     if module:
         lines.append(f"- This page belongs to the '{module}' module. Match that module's "
                      "page layout, density, and UX conventions.")
     if ref:
         lines.append(f"- Mirror the structure and visual language of the existing page "
                      f"'{ref}' as the primary reference.")
-    if api_mode == "live":
-        lines.append("- Data will be wired to real backend endpoints; present data as if it "
-                     "loads from those endpoints (still use realistic sample rows for the preview).")
-    else:
-        lines.append("- Use mock/placeholder data for now (no real API calls expected).")
     if depth == "functional":
         lines.append("- Interactions must be fully functional in the preview: working client-side "
                      "search, filters, pagination, tab switching, and row selection.")
@@ -256,7 +292,10 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
                   clarification: Optional[Dict[str, Any]] = None,
                   feedback: Optional[str] = None,
                   variation: bool = False,
-                  prior_code: Optional[str] = None) -> str:
+                  prior_code: Optional[str] = None,
+                  llm_stage: str = "generator",
+                  vision_block: str = "",
+                  api_contract_block: str = "") -> str:
     tokens = _design_tokens_by_category(bundle)
 
     allowed = []
@@ -306,7 +345,7 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
         "component_index": _component_specs(bundle),
     }
 
-    clar_block = _clarification_block(clarification or {})
+    clar_block = _clarification_block(clarification or {}, api_faithful=bool(api_contract_block))
     regen_block = _regenerate_block(feedback, variation)
 
     # Page-type guardrails (fix for cloning a list-report's chrome onto a detail tab).
@@ -330,17 +369,11 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
 
     patch_block = ""
     if prior_code:
-        fb = (feedback or "").strip() or "Improve fidelity to the requirements and design system."
-        patch_block = (
-            "=== REVISION MODE — PATCH THE EXISTING PAGE ===\n"
-            "You are REVISING the page below. Apply ONLY the fixes listed, keep\n"
-            "everything that already works, and return the COMPLETE updated HTML\n"
-            "document. Do NOT start over or drop existing sections.\n"
-            f"FIXES TO APPLY:\n{fb}\n\n"
-            "--- CURRENT PAGE ---\n"
-            f"{prior_code[:16000]}\n"
-            "--- END CURRENT PAGE ---\n"
+        patch_block = build_patch_block(
+            prior_code, feedback, spec.sections, llm_stage=llm_stage, char_limit=16000
         )
+    section_ids = [s.id for s in spec.sections]
+    tag_block = section_tag_instructions("html", section_ids) if not prior_code else ""
 
     raw_req = (spec.raw_requirements or "").strip()
     raw_block = ""
@@ -386,6 +419,9 @@ host application. It must be indistinguishable from the app's existing pages.
 {regen_block}
 
 {patch_block}
+{vision_block}
+{api_contract_block}
+{tag_block}
 The design tokens and the component CSS kit are ALREADY injected into the page
 head. Do NOT paste tokens or redefine component styles. Build the page with
 PLAIN HTML using the component classes below.
@@ -580,6 +616,10 @@ def generate_html_preview(
     feedback: Optional[str] = None,
     variation: bool = False,
     prior_code: Optional[str] = None,
+    llm_stage: str = "generator",
+    reference_image_b64: Optional[str] = None,
+    reference_image_type: str = "image/png",
+    api_faithful: bool = False,
 ) -> Dict[str, Any]:
     """
     Generate a standalone HTML preview page for the planned module.
@@ -597,7 +637,7 @@ def generate_html_preview(
     preview_dir.mkdir(parents=True, exist_ok=True)
     preview_path = str(preview_dir / "index.html")
 
-    llm_cfg = _resolve_llm(provider, openai_model, stage="generator")
+    llm_cfg = _resolve_llm(provider, openai_model, stage=llm_stage)
 
     if llm_cfg is None:
         log.append("[stage4-html] No LLM key set — writing structural fallback preview.")
@@ -609,23 +649,45 @@ def generate_html_preview(
 
     provider_name, model, api_key, cfg = llm_cfg
     effort_note = f" effort={cfg.effort}" if cfg else ""
-    log.append(f"[stage4-html] calling {provider_name}/{model}{effort_note} to generate preview HTML…")
+    log.append(f"[stage4-html] calling {provider_name}/{model}{effort_note} "
+               f"({llm_stage}) to generate preview HTML…")
 
     try:
+        vision_images = []
+        if llm_stage == "editor" and prior_code:
+            from vision_edit import prepare_vision_edit
+            vision_images, vlog = prepare_vision_edit(
+                out_dir,
+                reference_b64=reference_image_b64,
+                reference_media_type=reference_image_type,
+                capture_current=True,
+            )
+            log.extend(vlog)
+
+        api_block = build_api_ui_contract_block(spec, coverage, bundle) if api_faithful else ""
+        if api_faithful:
+            log.append("[stage4-html] API-faithful mode — UI fields must match API contract.")
+        vision_block = vision_prompt_block(vision_images, feedback or "") if vision_images else ""
         user_prompt = _build_prompt(spec, coverage, bundle, clarification,
                                     feedback=feedback, variation=variation,
-                                    prior_code=prior_code)
-        # Patch runs refine at low temperature; explicit variation samples high.
-        # (temperature only affects the Anthropic fallback path — OpenAI GPT-5
-        # models are steered by reasoning effort/verbosity from the stage config.)
+                                    prior_code=prior_code, llm_stage=llm_stage,
+                                    vision_block=vision_block,
+                                    api_contract_block=api_block)
         if prior_code:
             temperature = 0.2
         elif (feedback or variation):
             temperature = 0.9
         else:
             temperature = 0.6
-        raw = _call_llm(SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
-                        cfg=cfg, temperature=temperature)
+        oai_imgs, oai_mts = flatten_for_openai(vision_images) if vision_images else ([], [])
+        anthropic_imgs = flatten_for_anthropic(vision_images) if vision_images else None
+        raw = _call_llm(
+            SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
+            cfg=cfg, temperature=temperature, stage=llm_stage,
+            images=oai_imgs or None,
+            image_types=oai_mts or None,
+            vision_images=anthropic_imgs,
+        )
     except Exception as e:  # noqa: BLE001
         log.append(f"[stage4-html] LLM call failed: {e} — writing fallback.")
         html = _fallback_html(spec, coverage)
@@ -640,6 +702,14 @@ def generate_html_preview(
         html = re.sub(r"^```[a-z]*\n?", "", html)
         html = re.sub(r"\n?```$", "", html)
         html = html.strip()
+
+    if prior_code:
+        try:
+            html, merged_ids = apply_partial_merge(html, prior_code)
+            if merged_ids:
+                log.append(f"[stage4-html] merged targeted section(s): {', '.join(merged_ids)}")
+        except Exception as merge_err:  # noqa: BLE001
+            log.append(f"[stage4-html] section merge skipped: {merge_err}")
 
     if not html.lower().startswith("<!doctype") and not html.lower().startswith("<html"):
         # Try to extract just the HTML portion

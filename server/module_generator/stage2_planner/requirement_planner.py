@@ -167,6 +167,9 @@ def _condense_context_for_prompt(bundle: ContextBundle, max_endpoints: int = 120
     lines.append("")
 
     # --- API: candidate data sources, grouped by module ---
+    if not api.endpoints:
+        lines.append("API: (no reference file — infer reasonable fields from the description.)")
+        return "\n".join(lines)
     lines.append(f"API base_url: {api.base_url}, auth: {api.auth_scheme}")
     lines.append(f"API modules: {api.modules}")
     lines.append("API endpoints (method, path, module, summary, key fields):")
@@ -178,14 +181,18 @@ def _condense_context_for_prompt(bundle: ContextBundle, max_endpoints: int = 120
 
 
 def _call_anthropic(system_prompt: str, user_prompt: str) -> str:
+    import time
     from http_util import post_json
+    from token_usage import record_anthropic_response
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("ANTHROPIC_API_KEY not set")
 
+    model = "claude-sonnet-4-6"
+    t0 = time.monotonic()
     payload = {
-        "model": "claude-sonnet-4-6",
+        "model": model,
         "max_tokens": 4096,
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
@@ -199,13 +206,15 @@ def _call_anthropic(system_prompt: str, user_prompt: str) -> str:
             "anthropic-version": "2023-06-01",
         },
     )
+    record_anthropic_response("planner", model, data, int((time.monotonic() - t0) * 1000))
     text_blocks = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
     return "\n".join(text_blocks)
 
 
 def _call_openai(system_prompt: str, user_prompt: str, model: Optional[str] = None,
                  effort: Optional[str] = None, verbosity: Optional[str] = None,
-                 max_output_tokens: int = 8000, timeout: int = 120) -> str:
+                 max_output_tokens: int = 8000, timeout: int = 120,
+                 stage: str = "planner") -> str:
     from llm import resolve_stage, call_openai_responses
 
     api_key = os.environ.get("OPENAI_API_KEY")
@@ -222,6 +231,7 @@ def _call_openai(system_prompt: str, user_prompt: str, model: Optional[str] = No
         system_prompt, user_prompt, api_key,
         model=model, effort=effort, verbosity=verbosity,
         json_mode=True, max_output_tokens=max_output_tokens, timeout=timeout,
+        stage=stage,
     )
 
 
@@ -347,7 +357,8 @@ def _heuristic_fallback_plan(description: str, bundle: ContextBundle) -> ModuleS
 
 
 def plan_module(description: str, bundle: ContextBundle, force_heuristic: bool = False,
-                 provider: str = "auto", openai_model: str = "gpt-4o") -> ModuleSpec:
+                 provider: str = "auto", openai_model: str = "gpt-4o",
+                 api_faithful: bool = False) -> ModuleSpec:
     """
     provider: "anthropic" | "openai" | "auto"
       "auto" uses Anthropic if ANTHROPIC_API_KEY is set, else OpenAI if
@@ -383,6 +394,13 @@ def plan_module(description: str, bundle: ContextBundle, force_heuristic: bool =
 
     context_str = _condense_context_for_prompt(bundle)
     user_prompt = f"MODULE DESCRIPTION:\n{description}\n\nCONTEXT BUNDLE:\n{context_str}"
+    if api_faithful and bundle.api.endpoints:
+        from api_field_contract import build_endpoint_catalog, planner_api_faithful_addon
+        user_prompt += (
+            f"\n\nAPI ENDPOINT FIELD CATALOG:\n"
+            f"{json.dumps(build_endpoint_catalog(bundle.api), indent=2)}"
+        )
+        user_prompt += planner_api_faithful_addon()
     try:
         print(f"[stage2] calling {label}...")
         raw = call(SYSTEM_PROMPT, user_prompt)

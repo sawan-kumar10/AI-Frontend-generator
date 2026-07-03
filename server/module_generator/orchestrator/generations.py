@@ -20,6 +20,19 @@ def _index_path(out_dir: str) -> Path:
     return Path(out_dir) / "generations" / "index.json"
 
 
+def read_preview_source(out_dir: str) -> str:
+    """Deliverable source of the current preview (page.jsx preferred, else index.html)."""
+    prev = Path(out_dir) / "preview"
+    for name in ("page.jsx", "index.html"):
+        p = prev / name
+        if p.exists():
+            try:
+                return p.read_text(errors="ignore")
+            except Exception:
+                continue
+    return ""
+
+
 def list_generations(out_dir: str) -> List[Dict[str, Any]]:
     p = _index_path(out_dir)
     if not p.exists():
@@ -47,9 +60,12 @@ def record_generation(out_dir: str, run_id: str,
     vdir.mkdir(parents=True, exist_ok=True)
 
     size = 0
+    jsx_src = out / "preview" / "page.jsx"
     if preview.exists():
         shutil.copy(preview, vdir / "index.html")
         size = preview.stat().st_size
+    if jsx_src.exists():
+        shutil.copy(jsx_src, vdir / "page.jsx")
 
     entry = {
         "version": n,

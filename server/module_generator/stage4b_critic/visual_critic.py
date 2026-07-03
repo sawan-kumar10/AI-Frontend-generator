@@ -216,12 +216,16 @@ def _critique_payload_text(checklist: Dict[str, Any], palette: List[str],
 
 def _call_anthropic_vision(system: str, text: str, png_b64: Optional[str],
                            api_key: str, model: str) -> str:
+    import time
+    from token_usage import record_anthropic_response
+
     content: List[Dict[str, Any]] = [{"type": "text", "text": text}]
     if png_b64:
         content.insert(0, {
             "type": "image",
             "source": {"type": "base64", "media_type": "image/png", "data": png_b64},
         })
+    t0 = time.monotonic()
     data = post_json(
         "https://api.anthropic.com/v1/messages",
         {"model": model, "max_tokens": 1500, "temperature": 0.2,
@@ -230,6 +234,7 @@ def _call_anthropic_vision(system: str, text: str, png_b64: Optional[str],
                  "content-type": "application/json"},
         timeout=120,
     )
+    record_anthropic_response("critic", model, data, int((time.monotonic() - t0) * 1000))
     return data["content"][0]["text"]
 
 
@@ -245,6 +250,7 @@ def _call_openai_vision(system: str, text: str, png_b64: Optional[str],
         images=[png_b64] if png_b64 else None,
         max_output_tokens=cfg.max_output_tokens if cfg else 2000,
         timeout=cfg.timeout if cfg else 90,
+        stage="critic",
     )
 
 

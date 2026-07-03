@@ -21,6 +21,7 @@ class PipelineState(TypedDict, total=False):
     design_system_path: str
     api_path: str
     api_format: str
+    api_enabled: bool              # True when an API reference file was provided
     description: str
     original_description: str
     llm_provider: str

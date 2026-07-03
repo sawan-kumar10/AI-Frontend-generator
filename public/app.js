@@ -1,8 +1,204 @@
 const form = document.getElementById('generate-form');
 const submitBtn = document.getElementById('submit-btn');
 const formError = document.getElementById('form-error');
-const resultsPanel = document.getElementById('results-panel');
-const emptyPanel = document.getElementById('empty-panel');
+const inputsStatus = document.getElementById('inputs-status');
+const inputsStatusText = document.getElementById('inputs-status-text');
+const charCountEl = document.getElementById('char-count');
+const themeToggle = document.getElementById('theme-toggle');
+const descriptionInput = document.getElementById('description-input');
+const descriptionTextarea = document.getElementById('description');
+
+const REQUIRED_FILE_TARGETS = ['repo', 'design_system'];
+const DL_NAMES = {
+  coverage: 'coverage_report.json',
+  spec: 'module_spec.json',
+  bundle: 'context_bundle.json',
+  validation: 'validation_report.json',
+};
+const paneRawText = {};
+
+// Theme
+(function initTheme() {
+  const stored = localStorage.getItem('mg-theme');
+  if (stored === 'dark' || stored === 'light') {
+    document.documentElement.setAttribute('data-theme', stored);
+  }
+}());
+
+if (themeToggle) {
+  themeToggle.addEventListener('click', () => {
+    const root = document.documentElement;
+    const isDark = root.getAttribute('data-theme') === 'dark' ||
+      (!root.getAttribute('data-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    const next = isDark ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    localStorage.setItem('mg-theme', next);
+  });
+}
+
+function formatFileSize(bytes) {
+  if (!bytes) return '';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function highlightJson(text) {
+  const escaped = escapeHtml(text);
+  return escaped.replace(
+    /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
+    (match, str, colon, bool, nil, num) => {
+      if (str !== undefined) {
+        return colon
+          ? `<span class="json-key">${str}</span>${colon}`
+          : `<span class="json-string">${str}</span>`;
+      }
+      if (bool) return `<span class="json-bool">${bool}</span>`;
+      if (nil) return `<span class="json-null">${nil}</span>`;
+      if (num) return `<span class="json-number">${num}</span>`;
+      return match;
+    }
+  );
+}
+
+function wrapCodeBlock(html, lineCount) {
+  const nums = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n');
+  return `<span class="line-nums" aria-hidden="true">${nums}</span><code class="code-body">${html}</code>`;
+}
+
+function colorizeLogLine(line) {
+  const lower = line.toLowerCase();
+  let cls = 'log-info';
+  if (/\b(error|failed|exception|traceback)\b/.test(lower)) cls = 'log-error';
+  else if (/\b(warn|warning|skip)\b/.test(lower)) cls = 'log-warn';
+  else if (/\b(done|success|complete|ok|finished|approved)\b/.test(lower)) cls = 'log-success';
+  return `<span class="${cls}">${escapeHtml(line)}</span>`;
+}
+
+function updateDropzoneUI(input) {
+  const zone = input.closest('.dropzone');
+  if (!zone) return;
+  const target = zone.dataset.target;
+  const label = zone.querySelector('.dz-file');
+  const sizeEl = zone.querySelector(`[data-size-for="${target}"]`);
+  const fileRow = zone.querySelector('.dz-file-row');
+  const removeBtn = zone.querySelector(`[data-remove-for="${target}"]`);
+  const file = input.files && input.files[0];
+
+  if (file) {
+    if (label) label.textContent = file.name;
+    if (sizeEl) sizeEl.textContent = formatFileSize(file.size);
+    if (fileRow) fileRow.hidden = false;
+    if (removeBtn) removeBtn.hidden = false;
+    zone.classList.add('has-file');
+    zone.classList.remove('missing');
+  } else {
+    if (label) label.textContent = 'No file selected';
+    if (sizeEl) sizeEl.textContent = '';
+    if (fileRow) fileRow.hidden = true;
+    if (removeBtn) removeBtn.hidden = true;
+    zone.classList.remove('has-file');
+    if (zone.dataset.required === 'true') zone.classList.add('missing');
+  }
+  updateFormReady();
+}
+
+function updateFormReady() {
+  let uploaded = 0;
+  REQUIRED_FILE_TARGETS.forEach((t) => {
+    const input = document.querySelector(`.dropzone[data-target="${t}"] input[type="file"]`);
+    if (input && input.files && input.files.length) uploaded += 1;
+  });
+  const desc = descriptionTextarea && descriptionTextarea.value.trim();
+  const ready = uploaded === REQUIRED_FILE_TARGETS.length && Boolean(desc);
+
+  if (inputsStatusText) {
+    inputsStatusText.textContent = uploaded === REQUIRED_FILE_TARGETS.length
+      ? 'Required files uploaded' + (hasApiFile() ? ' (+ API reference)' : '')
+      : `${uploaded} of ${REQUIRED_FILE_TARGETS.length} required files uploaded`;
+  }
+  if (inputsStatus) {
+    inputsStatus.classList.toggle('complete', uploaded === REQUIRED_FILE_TARGETS.length && Boolean(desc));
+  }
+
+  document.querySelectorAll('.dropzone[data-required="true"]').forEach((zone) => {
+    const input = zone.querySelector('input[type="file"]');
+    const has = input && input.files && input.files.length;
+    zone.classList.toggle('missing', !has);
+  });
+
+  const apiFormatWrap = document.getElementById('api-format-wrap');
+  if (apiFormatWrap) apiFormatWrap.classList.toggle('disabled-optional', !hasApiFile());
+
+  if (submitBtn && !submitBtn.classList.contains('is-loading')) {
+    submitBtn.disabled = !ready;
+  }
+}
+
+function hasApiFile() {
+  const input = document.getElementById('api-input');
+  return Boolean(input && input.files && input.files.length);
+}
+
+function updateCharCount() {
+  if (!charCountEl || !descriptionTextarea) return;
+  const len = descriptionTextarea.value.length;
+  charCountEl.textContent = len.toLocaleString();
+  updateFormReady();
+}
+
+// Dropzone: change, drag-drop, remove
+document.querySelectorAll('.dropzone input[type="file"]').forEach((input) => {
+  input.addEventListener('change', () => updateDropzoneUI(input));
+
+  const zone = input.closest('.dropzone');
+  if (!zone) return;
+
+  ['dragenter', 'dragover'].forEach((evt) => {
+    zone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      zone.classList.add('drag-over');
+    });
+  });
+  ['dragleave', 'drop'].forEach((evt) => {
+    zone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      zone.classList.remove('drag-over');
+    });
+  });
+  zone.addEventListener('drop', (e) => {
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length) {
+      input.files = files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
+});
+
+document.querySelectorAll('.dz-remove').forEach((btn) => {
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const target = btn.dataset.removeFor;
+    const zone = document.querySelector(`.dropzone[data-target="${target}"]`);
+    const input = zone && zone.querySelector('input[type="file"]');
+    if (input) {
+      input.value = '';
+      updateDropzoneUI(input);
+      if (target === 'description_file' && descriptionTextarea) {
+        // keep textarea content — only clear the optional file
+      }
+    }
+  });
+});
 const stage1 = document.getElementById('stage-1');
 const stage2 = document.getElementById('stage-2');
 const stage3 = document.getElementById('stage-3');
@@ -16,6 +212,7 @@ const downloadsEl = document.getElementById('downloads');
 const runStatusEl = document.getElementById('run-status');
 const runStatusStage = document.getElementById('run-status-stage');
 const runStatusDetail = document.getElementById('run-status-detail');
+const tokenUsageEl = document.getElementById('token-usage');
 
 const deliveryEl = document.getElementById('delivery');
 const deliveryInfo = document.getElementById('delivery-info');
@@ -24,8 +221,13 @@ const previewStatus = document.getElementById('preview-status');
 const previewFrame = document.getElementById('preview-frame');
 const regenToggle = document.getElementById('regen-toggle');
 const regenBox = document.getElementById('regen-box');
-const regenText = document.getElementById('regen-text');
 const regenSubmit = document.getElementById('regen-submit');
+const modifyToggle = document.getElementById('modify-toggle');
+const modifyBox = document.getElementById('modify-box');
+const modifyText = document.getElementById('modify-text');
+const modifySubmit = document.getElementById('modify-submit');
+const modifyScreenshot = document.getElementById('modify-screenshot');
+const modifyScreenshotPreview = document.getElementById('modify-screenshot-preview');
 const versionsEl = document.getElementById('versions');
 
 const historyBtn = document.getElementById('history-btn');
@@ -57,30 +259,16 @@ let currentJobId = null;
 let pollTimer = null;
 let lastAutoOpenedJob = null;
 
-// Dropzone filename display
-document.querySelectorAll('.dropzone input[type="file"]').forEach((input) => {
-  input.addEventListener('change', () => {
-    const zone = input.closest('.dropzone');
-    const label = zone.querySelector('.dz-file');
-    if (input.files && input.files.length) {
-      label.textContent = input.files[0].name;
-      zone.classList.add('has-file');
-    } else {
-      label.textContent = 'No file selected';
-      zone.classList.remove('has-file');
-    }
-  });
-});
-
 // Description file upload -> read as text and drop it into the textarea
-const descriptionInput = document.getElementById('description-input');
-const descriptionTextarea = document.getElementById('description');
 if (descriptionInput) {
   descriptionInput.addEventListener('change', () => {
     const file = descriptionInput.files && descriptionInput.files[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => { descriptionTextarea.value = String(reader.result || '').trim(); };
+    reader.onload = () => {
+      descriptionTextarea.value = String(reader.result || '').trim();
+      updateCharCount();
+    };
     reader.onerror = () => {
       formError.hidden = false;
       formError.textContent = 'Could not read ' + file.name + ' as text.';
@@ -88,6 +276,15 @@ if (descriptionInput) {
     reader.readAsText(file);
   });
 }
+
+if (descriptionTextarea) {
+  descriptionTextarea.addEventListener('input', updateCharCount);
+  updateCharCount();
+}
+
+// Init required dropzone missing state
+document.querySelectorAll('.dropzone[data-required="true"]').forEach((z) => z.classList.add('missing'));
+updateFormReady();
 
 const STAGE_LABELS = {
   ingest: 'Stage 1 — Ingest',
@@ -122,8 +319,31 @@ const PANE_PLACEHOLDERS = {
 };
 
 function setPaneContent(pane, text, isPlaceholder) {
-  pane.textContent = text;
-  pane.classList.toggle('empty', !!isPlaceholder);
+  const tabName = pane.id.replace('pane-', '');
+  const shell = pane.closest('.tab-pane-shell');
+
+  if (isPlaceholder) {
+    paneRawText[tabName] = '';
+    pane.innerHTML = escapeHtml(text);
+    pane.classList.add('empty');
+    pane.classList.remove('has-lines');
+    if (shell) shell.classList.remove('has-content');
+    return;
+  }
+
+  paneRawText[tabName] = text;
+  pane.classList.remove('empty');
+  if (shell) shell.classList.add('has-content');
+
+  if (tabName === 'log') {
+    pane.innerHTML = text.split('\n').map(colorizeLogLine).join('\n');
+    const scroll = pane.closest('.pane-scroll');
+    if (scroll) scroll.scrollTop = scroll.scrollHeight;
+  } else {
+    const lines = text.split('\n');
+    pane.innerHTML = wrapCodeBlock(highlightJson(text), lines.length);
+    pane.classList.add('has-lines');
+  }
 }
 
 function markTabHasData(tabName, hasData) {
@@ -145,17 +365,26 @@ function hideRunStatus() {
 }
 
 function activateTab(tabName) {
-  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-  document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList.remove('active');
+    b.setAttribute('aria-selected', 'false');
+  });
+  document.querySelectorAll('.tab-pane-shell').forEach((s) => s.classList.remove('active'));
   const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
-  const pane = document.getElementById('pane-' + tabName);
-  if (btn) btn.classList.add('active');
-  if (pane) pane.classList.add('active');
+  const shell = document.querySelector(`.tab-pane-shell[data-pane="${tabName}"]`);
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute('aria-selected', 'true');
+  }
+  if (shell) shell.classList.add('active');
 }
 
 function resetPanes() {
   Object.entries(PANE_PLACEHOLDERS).forEach(([tab, msg]) => {
-    setPaneContent(document.getElementById('pane-' + tab), msg, true);
+    const placeholder = tab === 'log'
+      ? 'Run the pipeline to see the run log stream here.'
+      : msg;
+    setPaneContent(document.getElementById('pane-' + tab), placeholder, true);
     markTabHasData(tab, false);
   });
   activateTab('log');
@@ -166,9 +395,49 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => activateTab(btn.dataset.tab));
 });
 
+resetPanes();
+
+// Pane copy / download actions
+document.querySelectorAll('.pane-action[data-copy]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const tab = btn.dataset.copy;
+    const text = paneRawText[tab];
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.classList.add('copied');
+      const label = btn.querySelector('.pane-action-label');
+      if (label) {
+        const orig = label.textContent;
+        label.textContent = 'Copied!';
+        setTimeout(() => {
+          btn.classList.remove('copied');
+          label.textContent = orig;
+        }, 1500);
+      }
+    } catch (_) { /* clipboard unavailable */ }
+  });
+});
+
+document.querySelectorAll('.pane-action[data-download]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const tab = btn.dataset.download;
+    const text = paneRawText[tab];
+    if (!text) return;
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = DL_NAMES[tab] || tab + '.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+});
+
 function setStage(el, state) {
-  el.classList.remove('active', 'done');
-  if (state) el.classList.add(state);
+  el.classList.remove('active', 'done', 'waiting', 'error');
+  if (!state) return;
+  state.split(/\s+/).forEach((s) => el.classList.add(s));
 }
 
 function resetStages() {
@@ -185,7 +454,7 @@ function reflectStages(job) {
   setStage(stage1, done >= 1 ? 'done' : (stage === 'ingest' ? 'active' : null));
   setStage(stage2, done >= 2 ? 'done' : (stage === 'plan' || stage === 'clarify' ? 'active' : null));
   if (job.awaiting_approval) {
-    setStage(stage3, 'active');
+    setStage(stage3, 'active waiting');
   } else if (job.status === 'approved' || job.status === 'approved_pending_generation' ||
              job.status === 'rejected' || done >= 3) {
     setStage(stage3, 'done');
@@ -397,6 +666,38 @@ function fmtTime(epochSeconds) {
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+function renderTokenUsage(usage) {
+  if (!tokenUsageEl) return;
+  const t = (usage && usage.totals) || {};
+  const calls = (usage && usage.calls) || [];
+  if (!calls.length) {
+    tokenUsageEl.hidden = true;
+    tokenUsageEl.innerHTML = '';
+    return;
+  }
+  tokenUsageEl.hidden = false;
+  const tok = (t.total_tokens || 0).toLocaleString();
+  const cost = (t.cost_usd || 0).toFixed(4);
+  const ms = t.latency_ms || 0;
+  const secs = Math.round(ms / 1000);
+  const dur = secs >= 60 ? `${Math.floor(secs / 60)}m ${secs % 60}s` : `${secs}s`;
+  const byStage = usage.by_stage || {};
+  const stageRows = Object.entries(byStage).map(([st, b]) =>
+    `<tr><td>${st}</td><td>${(b.call_count || 0)}</td>` +
+    `<td>${(b.total_tokens || 0).toLocaleString()}</td>` +
+    `<td>$${(b.cost_usd || 0).toFixed(4)}</td>` +
+    `<td>${Math.round((b.latency_ms || 0) / 1000)}s</td></tr>`
+  ).join('');
+  tokenUsageEl.innerHTML =
+    `<div class="token-usage-head">API usage this run</div>` +
+    `<div class="token-usage-summary">${tok} tokens · ~$${cost} · ${dur} LLM time · ${t.call_count || 0} call(s)</div>` +
+    (stageRows
+      ? `<table class="token-usage-table"><thead><tr>` +
+        `<th>Stage</th><th>Calls</th><th>Tokens</th><th>Est. cost</th><th>Time</th></tr></thead>` +
+        `<tbody>${stageRows}</tbody></table>`
+      : '');
+}
+
 function renderVersions(generations) {
   if (!generations || generations.length <= 1) {
     // With only one version there's nothing to navigate between yet.
@@ -418,42 +719,137 @@ function renderVersions(generations) {
 
 async function submitRegenerate() {
   if (!currentJobId) return;
-  const feedback = regenText.value.trim();
   regenSubmit.disabled = true;
   regenToggle.disabled = true;
-  showRunStatus('generate', feedback
-    ? 'Regenerating with your feedback…'
-    : 'Regenerating a fresh variation…', null);
+  modifyToggle.disabled = true;
+  showRunStatus('generate', 'Generating a fresh variation from scratch…', null);
   try {
     const res = await fetch(`/api/jobs/${currentJobId}/regenerate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feedback }),
+      body: JSON.stringify({ feedback: '' }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       showRunStatus('done', (err.detail || err.error || 'Regenerate failed') + ` (${res.status})`, 'error');
       regenSubmit.disabled = false;
       regenToggle.disabled = false;
+      modifyToggle.disabled = false;
       return;
     }
   } catch (err) {
     showRunStatus('done', 'Regenerate failed: ' + err.message, 'error');
     regenSubmit.disabled = false;
     regenToggle.disabled = false;
+    modifyToggle.disabled = false;
     return;
   }
   regenBox.hidden = true;
-  regenText.value = '';
-  // Allow the new version to auto-open when it's ready.
   lastAutoOpenedJob = null;
-  submitBtn.disabled = true;
-  submitBtn.querySelector('.run-btn-label').textContent = 'Regenerating…';
+  submitBtn.querySelector('.run-btn-label').textContent = 'Working…';
+  setSubmitLoading(true);
   pollTimer = setTimeout(pollJob, 800);
 }
 
-regenToggle.addEventListener('click', () => { regenBox.hidden = !regenBox.hidden; });
+function resetModifyScreenshot() {
+  if (modifyScreenshot) modifyScreenshot.value = '';
+  if (modifyScreenshotPreview) {
+    modifyScreenshotPreview.hidden = true;
+    modifyScreenshotPreview.src = '';
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result || '';
+      const comma = String(dataUrl).indexOf(',');
+      resolve({
+        b64: comma >= 0 ? String(dataUrl).slice(comma + 1) : String(dataUrl),
+        type: file.type || 'image/png',
+      });
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+if (modifyScreenshot) {
+  modifyScreenshot.addEventListener('change', () => {
+    const file = modifyScreenshot.files && modifyScreenshot.files[0];
+    if (!file) {
+      resetModifyScreenshot();
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    modifyScreenshotPreview.src = url;
+    modifyScreenshotPreview.hidden = false;
+    modifyScreenshotPreview.onload = () => URL.revokeObjectURL(url);
+  });
+}
+
+async function submitModify() {
+  if (!currentJobId) return;
+  const instructions = modifyText.value.trim();
+  const file = modifyScreenshot && modifyScreenshot.files && modifyScreenshot.files[0];
+  if (!instructions && !file) {
+    modifyText.focus();
+    return;
+  }
+  modifySubmit.disabled = true;
+  modifyToggle.disabled = true;
+  regenToggle.disabled = true;
+  const statusMsg = file
+    ? 'Comparing screenshots and patching the page…'
+    : 'Patching the page from your instructions…';
+  showRunStatus('generate', statusMsg, null);
+  const payload = { instructions };
+  try {
+    if (file) {
+      const img = await readFileAsBase64(file);
+      payload.reference_image_b64 = img.b64;
+      payload.reference_image_type = img.type;
+    }
+    const res = await fetch(`/api/jobs/${currentJobId}/modify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showRunStatus('done', (err.detail || err.error || 'Modify failed') + ` (${res.status})`, 'error');
+      modifySubmit.disabled = false;
+      modifyToggle.disabled = false;
+      regenToggle.disabled = false;
+      return;
+    }
+  } catch (err) {
+    showRunStatus('done', 'Modify failed: ' + err.message, 'error');
+    modifySubmit.disabled = false;
+    modifyToggle.disabled = false;
+    regenToggle.disabled = false;
+    return;
+  }
+  modifyBox.hidden = true;
+  modifyText.value = '';
+  resetModifyScreenshot();
+  lastAutoOpenedJob = null;
+  submitBtn.querySelector('.run-btn-label').textContent = 'Working…';
+  setSubmitLoading(true);
+  pollTimer = setTimeout(pollJob, 800);
+}
+
+regenToggle.addEventListener('click', () => {
+  regenBox.hidden = !regenBox.hidden;
+  if (!regenBox.hidden) modifyBox.hidden = true;
+});
 regenSubmit.addEventListener('click', submitRegenerate);
+modifyToggle.addEventListener('click', () => {
+  modifyBox.hidden = !modifyBox.hidden;
+  if (!modifyBox.hidden) regenBox.hidden = true;
+});
+modifySubmit.addEventListener('click', submitModify);
 
 // History drawer
 async function openHistory() {
@@ -495,7 +891,9 @@ function renderDelivery(job) {
   const urls = job.artifact_urls || {};
   const delivery = job.delivery;
   const gen = (job.artifacts || {}).generation || {};
-  const isHtmlPreview = gen.status === 'html_generated' || gen.status === 'html_fallback';
+  const previewReady = Boolean(job.preview_url) ||
+    gen.status === 'html_generated' || gen.status === 'html_fallback' ||
+    gen.status === 'jsx_generated' || gen.status === 'jsx_fallback';
 
   if (job.status === 'generation_unavailable') {
     deliveryEl.hidden = false;
@@ -511,8 +909,7 @@ function renderDelivery(job) {
   const parts = [];
   const dls = [];
 
-  if (isHtmlPreview) {
-    // MVP: HTML preview is ready — open it in a new window (not inline).
+  if (previewReady) {
     const previewUrl = job.preview_url || (delivery && delivery.preview_html_path
       ? `/outputs/${job.run_id}/preview/index.html`
       : null);
@@ -524,23 +921,22 @@ function renderDelivery(job) {
       previewBtn.textContent = 'Open preview in new window ↗';
       previewBtn.disabled = false;
       previewBtn.dataset.previewUrl = previewUrl;
+      modifyToggle.hidden = false;
       regenToggle.hidden = false;
-      // Auto-open once per job (may be blocked by popup blockers; the button
-      // remains as the reliable path).
-      if (lastAutoOpenedJob !== job.job_id) {
+      if (lastAutoOpenedJob !== job.job_id && job.status === 'done') {
         lastAutoOpenedJob = job.job_id;
         window.open(previewUrl, '_blank', 'noopener');
       }
       dls.push(`<a href="${previewUrl}" target="_blank" rel="noopener">latest preview ↗</a>`);
     }
-    if (gen.status === 'html_fallback') {
-      parts.push('<span class="warn-text">Preview is structural only (no LLM key was set). ' +
-                 'Add ANTHROPIC_API_KEY or OPENAI_API_KEY for a fully rendered page.</span>');
+    if (gen.status === 'html_fallback' || gen.status === 'jsx_fallback') {
+      parts.push('<span class="warn-text">Preview is structural only (LLM generation failed). ' +
+                 'Check API key / quota, then use Modify or run again.</span>');
     }
     renderVersions(job.generations || []);
-  } else {
+  } else if (delivery) {
     previewBtn.hidden = false;
-    if (delivery) parts.push(`${delivery.file_count} file(s) in the module diff.`);
+    parts.push(`${delivery.file_count} file(s) in the module diff.`);
     if (urls.zip) dls.push(`<a href="${urls.zip}" download>module.zip ↓</a>`);
     if (urls.patch) dls.push(`<a href="${urls.patch}" download>module.patch ↓</a>`);
     if (urls.pr) {
@@ -596,9 +992,18 @@ async function openPreview() {
 }
 previewBtn.addEventListener('click', openPreview);
 
+function setSubmitLoading(loading) {
+  submitBtn.classList.toggle('is-loading', loading);
+  if (loading) {
+    submitBtn.disabled = true;
+  } else {
+    submitBtn.querySelector('.run-btn-label').textContent = 'Run pipeline';
+    updateFormReady();
+  }
+}
+
 function finish(msg, isError) {
-  submitBtn.disabled = false;
-  submitBtn.querySelector('.run-btn-label').textContent = 'Run pipeline';
+  setSubmitLoading(false);
   if (msg) {
     formError.hidden = false;
     formError.textContent = msg;
@@ -624,9 +1029,12 @@ async function pollJob() {
 
   reflectStages(job);
   renderArtifacts(job);
+  renderTokenUsage(job.token_usage);
 
   if (job.status === 'regenerating') {
-    showRunStatus('generate', 'Regenerating a new version…', null);
+    showRunStatus('generate', 'Generating a fresh variation…', null);
+  } else if (job.status === 'modifying') {
+    showRunStatus('generate', 'Applying edits (vision + patch)…', null);
   } else {
     const stage = job.awaiting_approval ? 'gate' : (job.current_stage || 'ingest');
     const detail = job.awaiting_approval
@@ -674,10 +1082,15 @@ async function pollJob() {
   }
   if (job.status === 'done') {
     renderDelivery(job);
+    modifySubmit.disabled = false;
+    modifyToggle.disabled = false;
+    regenSubmit.disabled = false;
+    regenToggle.disabled = false;
     const gen = (job.artifacts || {}).generation || {};
-    const isHtmlPreview = gen.status === 'html_generated' || gen.status === 'html_fallback';
-    const doneMsg = isHtmlPreview
-      ? 'HTML preview generated — loading in the panel below.'
+    const isPreview = gen.status === 'html_generated' || gen.status === 'html_fallback' ||
+      gen.status === 'jsx_generated' || gen.status === 'jsx_fallback' || Boolean(job.preview_url);
+    const doneMsg = isPreview
+      ? 'Preview ready — use Modify to refine or New variation for a fresh layout.'
       : 'Pipeline finished successfully.';
     showRunStatus('done', doneMsg, 'done');
     return finish(null);
@@ -713,7 +1126,7 @@ async function resolveGate(action, text) {
   }
   hideGate();
   submitBtn.querySelector('.run-btn-label').textContent = 'Working…';
-  submitBtn.disabled = true;
+  setSubmitLoading(true);
   pollTimer = setTimeout(pollJob, 800);
 }
 
@@ -740,21 +1153,23 @@ form.addEventListener('submit', async (e) => {
   if (previewPollTimer) clearTimeout(previewPollTimer);
   currentJobId = null;
 
-  submitBtn.disabled = true;
   submitBtn.querySelector('.run-btn-label').textContent = 'Running…';
+  setSubmitLoading(true);
 
-  emptyPanel.hidden = true;
-  resultsPanel.hidden = false;
   summaryEl.hidden = true;
   hideGate();
   hideClarify();
   clarifyRendered = false;
   deliveryEl.hidden = true;
+  modifyToggle.hidden = true;
+  modifyBox.hidden = true;
+  modifyText.value = '';
+  resetModifyScreenshot();
   regenToggle.hidden = true;
   regenBox.hidden = true;
-  regenText.value = '';
   versionsEl.hidden = true;
   versionsEl.innerHTML = '';
+  if (tokenUsageEl) { tokenUsageEl.hidden = true; tokenUsageEl.innerHTML = ''; }
   previewFrame.hidden = true;
   previewFrame.src = 'about:blank';
   previewStatus.textContent = '';

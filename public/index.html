@@ -1,21 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Module Generator — Stages 1–3 + Coverage Gate</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="grain"></div>
   <header class="top">
     <div class="top-inner">
       <div class="brand">
-        <span class="brand-mark">01→03</span>
+        <span class="brand-mark" aria-label="Stages 1 through 3">01→03</span>
         <span class="brand-name">Module Generator</span>
       </div>
       <div class="top-right">
         <span class="brand-sub">repo + design system + API docs → coverage gate</span>
+        <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle dark mode" title="Toggle theme">
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.5"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.5 9.5a5.5 5.5 0 01-7-7 5.5 5.5 0 107 7z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+        </button>
         <button type="button" id="history-btn" class="history-btn">History</button>
       </div>
     </div>
@@ -26,7 +32,7 @@
     <aside class="history-drawer" role="dialog" aria-modal="true" aria-labelledby="history-heading">
       <div class="history-drawer-head">
         <h2 id="history-heading">Generation history</h2>
-        <button type="button" id="history-close" class="history-close" aria-label="Close">×</button>
+        <button type="button" id="history-close" class="history-close" aria-label="Close history">×</button>
       </div>
       <p class="history-sub">Every past run that produced a page. Click to open its preview.</p>
       <div id="history-list" class="history-list"></div>
@@ -41,99 +47,172 @@
       </div>
 
       <form id="generate-form">
-        <div class="field-group">
-          <label class="dropzone" for="repo-input" data-target="repo">
-            <span class="dz-index">A</span>
-            <span class="dz-title">Repository</span>
-            <span class="dz-hint">.zip of your codebase (routes, components, package.json)</span>
-            <span class="dz-file" data-filename-for="repo">No file selected</span>
+        <div class="inputs-status" id="inputs-status" aria-live="polite">
+          <span class="inputs-status-dot"></span>
+          <span class="inputs-status-text" id="inputs-status-text">0 of 3 required files uploaded</span>
+        </div>
+
+        <div class="field-group field-group-row">
+          <label class="dropzone" for="repo-input" data-target="repo" data-required="true">
+            <span class="dz-badge" aria-hidden="true">A</span>
+            <span class="dz-body">
+              <span class="dz-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M10 13V3M10 3L6 7M10 3l4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 13v2a2 2 0 002 2h10a2 2 0 002-2v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </span>
+              <span class="dz-title">Repository</span>
+              <span class="dz-prompt">Drag &amp; drop or <span class="dz-browse">browse</span></span>
+              <span class="dz-hint">.zip of your codebase (routes, components, package.json)</span>
+              <span class="dz-file-row" hidden>
+                <span class="dz-file" data-filename-for="repo">No file selected</span>
+                <span class="dz-size" data-size-for="repo"></span>
+              </span>
+            </span>
+            <button type="button" class="dz-remove" data-remove-for="repo" aria-label="Remove repository file" hidden>×</button>
             <input type="file" id="repo-input" name="repo" accept=".zip" required />
           </label>
 
-          <label class="dropzone" for="ds-input" data-target="design_system">
-            <span class="dz-index">B</span>
-            <span class="dz-title">Design system</span>
-            <span class="dz-hint">.zip of tokens + components</span>
-            <span class="dz-file" data-filename-for="design_system">No file selected</span>
+          <label class="dropzone" for="ds-input" data-target="design_system" data-required="true">
+            <span class="dz-badge" aria-hidden="true">B</span>
+            <span class="dz-body">
+              <span class="dz-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M10 13V3M10 3L6 7M10 3l4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 13v2a2 2 0 002 2h10a2 2 0 002-2v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </span>
+              <span class="dz-title">Design system</span>
+              <span class="dz-prompt">Drag &amp; drop or <span class="dz-browse">browse</span></span>
+              <span class="dz-hint">.zip of tokens + components</span>
+              <span class="dz-file-row" hidden>
+                <span class="dz-file" data-filename-for="design_system">No file selected</span>
+                <span class="dz-size" data-size-for="design_system"></span>
+              </span>
+            </span>
+            <button type="button" class="dz-remove" data-remove-for="design_system" aria-label="Remove design system file" hidden>×</button>
             <input type="file" id="ds-input" name="design_system" accept=".zip" required />
           </label>
 
-          <label class="dropzone" for="api-input" data-target="api">
-            <span class="dz-index">C</span>
-            <span class="dz-title">API reference</span>
-            <span class="dz-hint">markdown, OpenAPI JSON, or the JSON template</span>
-            <span class="dz-file" data-filename-for="api">No file selected</span>
-            <input type="file" id="api-input" name="api" accept=".md,.json,.yaml,.yml,.txt" required />
+          <label class="dropzone dropzone-optional" for="api-input" data-target="api">
+            <span class="dz-badge dz-badge-optional" aria-hidden="true">C</span>
+            <span class="dz-body">
+              <span class="dz-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M10 13V3M10 3L6 7M10 3l4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 13v2a2 2 0 002 2h10a2 2 0 002-2v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </span>
+              <span class="dz-title">API reference (optional)</span>
+              <span class="dz-prompt">Drag &amp; drop or <span class="dz-browse">browse</span></span>
+              <span class="dz-hint">When provided, UI fields come from the API doc — markdown, OpenAPI JSON, or JSON template</span>
+              <span class="dz-file-row" hidden>
+                <span class="dz-file" data-filename-for="api">No file selected</span>
+                <span class="dz-size" data-size-for="api"></span>
+              </span>
+            </span>
+            <button type="button" class="dz-remove" data-remove-for="api" aria-label="Remove API reference file" hidden>×</button>
+            <input type="file" id="api-input" name="api" accept=".md,.json,.yaml,.yml,.txt" />
           </label>
         </div>
 
-        <div class="row two">
-          <div class="control">
+        <div class="row two" id="api-format-wrap">
+          <div class="control select-control">
             <label for="api-format">API reference format</label>
-            <select id="api-format" name="api_format">
-              <option value="markdown" selected>Markdown (API_REFERENCE.md style)</option>
-              <option value="json_template">JSON template</option>
-              <option value="openapi">OpenAPI / Swagger JSON</option>
-            </select>
+            <div class="select-wrap">
+              <select id="api-format" name="api_format">
+                <option value="markdown" selected>Markdown (API_REFERENCE.md style)</option>
+                <option value="json_template">JSON template</option>
+                <option value="openapi">OpenAPI / Swagger JSON</option>
+              </select>
+              <span class="select-chevron" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 4.5L6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+            </div>
           </div>
-          <div class="control">
+          <div class="control select-control">
             <label for="llm-provider">Stage 2 planner</label>
-            <select id="llm-provider" name="llm_provider">
-              <option value="auto" selected>Auto (env key, else heuristic fallback)</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="openai">OpenAI</option>
-            </select>
+            <div class="select-wrap">
+              <select id="llm-provider" name="llm_provider">
+                <option value="auto" selected>Auto (env key, else heuristic fallback)</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openai">OpenAI</option>
+              </select>
+              <span class="select-chevron" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 4.5L6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+            </div>
           </div>
         </div>
 
-        <div class="field-group">
-          <label class="dropzone" for="description-input" data-target="description_file">
-            <span class="dz-index">D</span>
-            <span class="dz-title">Page description (optional file)</span>
-            <span class="dz-hint">.txt or .md brief — upload instead of typing below</span>
-            <span class="dz-file" data-filename-for="description_file">No file selected</span>
+        <div class="form-row-secondary">
+          <label class="dropzone dropzone-optional" for="description-input" data-target="description_file">
+            <span class="dz-badge dz-badge-optional" aria-hidden="true">D</span>
+            <span class="dz-body">
+              <span class="dz-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M10 13V3M10 3L6 7M10 3l4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 13v2a2 2 0 002 2h10a2 2 0 002-2v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </span>
+              <span class="dz-title">Page description (optional file)</span>
+              <span class="dz-prompt">Drag &amp; drop or <span class="dz-browse">browse</span></span>
+              <span class="dz-hint">.txt or .md brief — upload instead of typing below</span>
+              <span class="dz-file-row" hidden>
+                <span class="dz-file" data-filename-for="description_file">No file selected</span>
+                <span class="dz-size" data-size-for="description_file"></span>
+              </span>
+            </span>
+            <button type="button" class="dz-remove" data-remove-for="description_file" aria-label="Remove description file" hidden>×</button>
             <input type="file" id="description-input" accept=".txt,.md" />
           </label>
+
+        <div class="control textarea-control">
+          <div class="floating-field">
+            <textarea id="description" name="description" rows="4"
+              placeholder=" "></textarea>
+            <label for="description" class="floating-label">New page description</label>
+            <span class="char-count" id="char-count" aria-live="polite">0</span>
+          </div>
+          <p class="field-helper" id="description-hint">Type the brief here, or upload a .txt/.md file above — it will be loaded into this box and can still be edited.</p>
+        </div>
         </div>
 
-        <div class="control">
-          <label for="description">New page description</label>
-          <textarea id="description" name="description" rows="4"
-            placeholder="Add a Lead Engagement Analytics page at /reports/lead-engagement-analytics: table of leads with call and email activity, date-range filter, and a per-lead communication summary panel. Wire to GET /leads, GET /calls, GET /emails."></textarea>
-          <p class="dz-hint" id="description-hint">Type the brief here, or upload a .txt/.md file above — it will be loaded into this box and can still be edited.</p>
-        </div>
-
-        <label class="checkbox-row">
-          <input type="checkbox" id="heuristic" name="heuristic" />
-          <span>Force heuristic fallback (skip LLM call even if a key is set)</span>
+        <div class="form-actions-row">
+        <label class="checkbox-row" for="heuristic">
+          <input type="checkbox" id="heuristic" name="heuristic" class="checkbox-input" />
+          <span class="checkbox-custom" aria-hidden="true"></span>
+          <span class="checkbox-text">
+            <span class="checkbox-label">Force heuristic fallback</span>
+            <span class="checkbox-caption">Skip the LLM call even if an API key is set</span>
+          </span>
         </label>
 
-        <button type="submit" id="submit-btn" class="run-btn">
+        <button type="submit" id="submit-btn" class="run-btn" disabled>
+          <span class="run-btn-spinner" aria-hidden="true"></span>
           <span class="run-btn-label">Run pipeline</span>
-          <span class="run-btn-arrow">→</span>
+          <span class="run-btn-arrow" aria-hidden="true">→</span>
         </button>
-        <p id="form-error" class="form-error" hidden></p>
+        </div>
+        <p id="form-error" class="form-error" hidden role="alert"></p>
       </form>
     </section>
 
-    <section class="panel results" id="results-panel" hidden>
-      <div class="stage-track">
-        <div class="stage" id="stage-1">
-          <span class="stage-dot"></span>
+    <div class="stage-bar">
+      <div class="stage-track" role="list" aria-label="Pipeline progress">
+        <div class="stage" id="stage-1" role="listitem">
+          <span class="stage-dot" aria-hidden="true">
+            <svg class="stage-check" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 5l2.5 2.5L8 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
           <span class="stage-label">1 — Ingest</span>
         </div>
-        <div class="stage-line"></div>
-        <div class="stage" id="stage-2">
-          <span class="stage-dot"></span>
+        <div class="stage-line" aria-hidden="true"></div>
+        <div class="stage" id="stage-2" role="listitem">
+          <span class="stage-dot" aria-hidden="true">
+            <svg class="stage-check" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 5l2.5 2.5L8 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
           <span class="stage-label">2 — Plan</span>
         </div>
-        <div class="stage-line"></div>
-        <div class="stage" id="stage-3">
-          <span class="stage-dot"></span>
+        <div class="stage-line" aria-hidden="true"></div>
+        <div class="stage" id="stage-3" role="listitem">
+          <span class="stage-dot" aria-hidden="true">
+            <svg class="stage-check" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 5l2.5 2.5L8 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
           <span class="stage-label">3 — Coverage gate</span>
         </div>
       </div>
+    </div>
 
+    <section class="panel results" id="results-panel">
       <div id="run-status" class="run-status" hidden>
         <span class="run-status-spinner" aria-hidden="true"></span>
         <div class="run-status-body">
@@ -141,6 +220,8 @@
           <div class="run-status-detail" id="run-status-detail">Preparing pipeline run.</div>
         </div>
       </div>
+
+      <div id="token-usage" class="token-usage" hidden></div>
 
       <div id="summary" class="summary" hidden></div>
 
@@ -164,20 +245,88 @@
         </div>
       </div>
 
-      <div class="tabs">
-        <button class="tab-btn active" data-tab="coverage">coverage_report.json</button>
-        <button class="tab-btn" data-tab="spec">module_spec.json</button>
-        <button class="tab-btn" data-tab="bundle">context_bundle.json</button>
-        <button class="tab-btn" data-tab="validation">validation_report.json</button>
-        <button class="tab-btn" data-tab="log">run log</button>
-      </div>
+      <div class="artifact-viewer">
+        <div class="tabs" role="tablist" aria-label="Pipeline artifacts">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="coverage">coverage_report.json</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="spec">module_spec.json</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="bundle">context_bundle.json</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="validation">validation_report.json</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="log">run log</button>
+        </div>
 
-      <div class="tab-panes">
-        <pre class="tab-pane active" id="pane-coverage"></pre>
-        <pre class="tab-pane" id="pane-spec"></pre>
-        <pre class="tab-pane" id="pane-bundle"></pre>
-        <pre class="tab-pane" id="pane-validation"></pre>
-        <pre class="tab-pane" id="pane-log"></pre>
+        <div class="tab-panes">
+          <div class="tab-pane-shell active" data-pane="coverage">
+            <div class="pane-toolbar">
+              <button type="button" class="pane-action" data-copy="coverage" aria-label="Copy coverage report">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.25"/><path d="M3 9.5V3a1.5 1.5 0 011.5-1.5H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Copy</span>
+              </button>
+              <button type="button" class="pane-action" data-download="coverage" aria-label="Download coverage report">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 2v7M7 9l2.5-2.5M7 9L4.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11h9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Download</span>
+              </button>
+            </div>
+            <div class="pane-scroll">
+              <pre class="tab-pane active" id="pane-coverage"><span class="pane-skeleton"></span></pre>
+            </div>
+          </div>
+          <div class="tab-pane-shell" data-pane="spec">
+            <div class="pane-toolbar">
+              <button type="button" class="pane-action" data-copy="spec" aria-label="Copy module spec">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.25"/><path d="M3 9.5V3a1.5 1.5 0 011.5-1.5H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Copy</span>
+              </button>
+              <button type="button" class="pane-action" data-download="spec" aria-label="Download module spec">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 2v7M7 9l2.5-2.5M7 9L4.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11h9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Download</span>
+              </button>
+            </div>
+            <div class="pane-scroll">
+              <pre class="tab-pane" id="pane-spec"><span class="pane-skeleton"></span></pre>
+            </div>
+          </div>
+          <div class="tab-pane-shell" data-pane="bundle">
+            <div class="pane-toolbar">
+              <button type="button" class="pane-action" data-copy="bundle" aria-label="Copy context bundle">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.25"/><path d="M3 9.5V3a1.5 1.5 0 011.5-1.5H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Copy</span>
+              </button>
+              <button type="button" class="pane-action" data-download="bundle" aria-label="Download context bundle">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 2v7M7 9l2.5-2.5M7 9L4.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11h9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Download</span>
+              </button>
+            </div>
+            <div class="pane-scroll">
+              <pre class="tab-pane" id="pane-bundle"><span class="pane-skeleton"></span></pre>
+            </div>
+          </div>
+          <div class="tab-pane-shell" data-pane="validation">
+            <div class="pane-toolbar">
+              <button type="button" class="pane-action" data-copy="validation" aria-label="Copy validation report">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.25"/><path d="M3 9.5V3a1.5 1.5 0 011.5-1.5H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Copy</span>
+              </button>
+              <button type="button" class="pane-action" data-download="validation" aria-label="Download validation report">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 2v7M7 9l2.5-2.5M7 9L4.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11h9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Download</span>
+              </button>
+            </div>
+            <div class="pane-scroll">
+              <pre class="tab-pane" id="pane-validation"><span class="pane-skeleton"></span></pre>
+            </div>
+          </div>
+          <div class="tab-pane-shell" data-pane="log">
+            <div class="pane-toolbar">
+              <button type="button" class="pane-action" data-copy="log" aria-label="Copy run log">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.25"/><path d="M3 9.5V3a1.5 1.5 0 011.5-1.5H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+                <span class="pane-action-label">Copy</span>
+              </button>
+            </div>
+            <div class="pane-scroll pane-scroll-log">
+              <pre class="tab-pane tab-pane-log" id="pane-log"><span class="pane-skeleton"></span></pre>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="downloads" id="downloads"></div>
@@ -188,25 +337,33 @@
         <div id="delivery-info" class="delivery-info"></div>
         <div class="delivery-actions">
           <button type="button" id="preview-btn" class="gate-btn approve">Open preview</button>
-          <button type="button" id="regen-toggle" class="gate-btn revise" hidden>Regenerate</button>
+          <button type="button" id="modify-toggle" class="gate-btn approve" hidden>Modify</button>
+          <button type="button" id="regen-toggle" class="gate-btn revise" hidden>New variation</button>
           <span id="preview-status" class="preview-status"></span>
         </div>
 
+        <div id="modify-box" class="modify-box" hidden>
+          <label for="modify-text" class="modify-label">What should change?</label>
+          <textarea id="modify-text" rows="3"
+            placeholder="Describe the edits — e.g. 'Remove the export toolbar', 'Make KPI tiles smaller', 'Match the uploaded screenshot layout'."></textarea>
+          <div class="modify-screenshot-row">
+            <label for="modify-screenshot" class="modify-label">Reference screenshot (optional)</label>
+            <input type="file" id="modify-screenshot" accept="image/png,image/jpeg,image/webp" />
+            <p class="modify-screenshot-hint">Upload a mockup or screenshot of the target look. The AI compares it to the current page.</p>
+            <img id="modify-screenshot-preview" class="modify-screenshot-preview" hidden alt="Reference screenshot preview" />
+          </div>
+          <button type="button" id="modify-submit" class="gate-btn approve">Apply changes →</button>
+        </div>
+
         <div id="regen-box" class="regen-box" hidden>
-          <textarea id="regen-text" rows="2"
-            placeholder="Optional: what should change? e.g. 'make the table denser, move filters into a toolbar, use card KPIs at the top'. Leave blank for a fresh variation."></textarea>
-          <button type="button" id="regen-submit" class="gate-btn approve">Generate new version →</button>
+          <p class="regen-hint">Generate a completely new layout from the same plan (uses more tokens than Modify).</p>
+          <button type="button" id="regen-submit" class="gate-btn revise">Generate new variation →</button>
         </div>
 
         <div id="versions" class="versions" hidden></div>
 
         <iframe id="preview-frame" class="preview-frame" hidden title="Module preview"></iframe>
       </div>
-    </section>
-
-    <section class="panel results-empty" id="empty-panel">
-      <div class="empty-mark">⌁</div>
-      <p>Output appears here once the pipeline runs.<br />Stages 1–3 run, then pause at the coverage gate for your approval.</p>
     </section>
   </main>
 
@@ -222,13 +379,23 @@
 
       <div class="clarify-field">
         <label for="cl-module">Which module is this page for? <span class="clarify-optional">(optional)</span></label>
-        <select id="cl-module"></select>
+        <div class="select-wrap">
+          <select id="cl-module"></select>
+          <span class="select-chevron" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 4.5L6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+        </div>
         <span class="clarify-hint">Matches the layout, styling, and UX of similar pages in that module. Leave on "Auto" if you named it in your instruction.</span>
       </div>
 
       <div class="clarify-field">
         <label for="cl-reference">Reference page to mirror <span class="clarify-optional">(optional)</span></label>
-        <select id="cl-reference"></select>
+        <div class="select-wrap">
+          <select id="cl-reference"></select>
+          <span class="select-chevron" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 4.5L6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+        </div>
         <span class="clarify-hint">An existing page with a similar workflow/structure to use as the primary reference. Leave on "Auto" if you named it in your instruction.</span>
       </div>
 

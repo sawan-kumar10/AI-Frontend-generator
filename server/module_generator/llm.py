@@ -34,11 +34,13 @@ having to touch every caller.
 from __future__ import annotations
 
 import os
+import time
 import urllib.error
 from dataclasses import dataclass
 from typing import List, Optional
 
 from http_util import post_json
+from token_usage import record_call, record_openai_response
 
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 
@@ -71,6 +73,9 @@ STAGE_DEFAULTS = {
     "planner":   StageLLM("gpt-5.4",      "medium", "medium", 8000,  timeout=120),
     "critic":    StageLLM("gpt-5.4-mini", "low",    "low",    2000,  timeout=90),
     "coverage":  StageLLM("gpt-5.4-mini", "low",    "low",    1500,  timeout=60),
+    # User-driven edits (Modify button): patch existing page, cheaper + faster than
+    # first-pass generation. Skips plan/coverage/critique.
+    "editor":    StageLLM("gpt-5.4",      "medium", "medium", 16000, timeout=180),
 }
 
 
@@ -109,13 +114,20 @@ def resolve_stage(stage: str, openai_model_override: str = "") -> StageLLM:
                     max_output_tokens=max_toks, timeout=timeout)
 
 
-def _build_input(user: str, images: Optional[List[str]]):
+def _build_input(
+    user: str,
+    images: Optional[List[str]] = None,
+    image_types: Optional[List[str]] = None,
+):
     """Responses API `input`: a single user turn with typed content parts."""
     parts: List[dict] = [{"type": "input_text", "text": user}]
-    for b64 in images or []:
+    for i, b64 in enumerate(images or []):
+        mt = "image/png"
+        if image_types and i < len(image_types):
+            mt = image_types[i]
         parts.append({
             "type": "input_image",
-            "image_url": f"data:image/png;base64,{b64}",
+            "image_url": f"data:{mt};base64,{b64}",
         })
     return [{"role": "user", "content": parts}]
 
@@ -159,20 +171,26 @@ def call_openai_responses(
     verbosity: Optional[str] = None,
     json_mode: bool = False,
     images: Optional[List[str]] = None,
+    image_types: Optional[List[str]] = None,
     max_output_tokens: int = 16384,
     timeout: int = 300,
+    stage: str = "",
 ) -> str:
     """Call the OpenAI Responses API and return the assistant text.
 
     Uses reasoning.effort + text.verbosity instead of temperature. Degrades
     gracefully if a given model rejects a knob (older models 400 on
     reasoning/verbosity/json format): retries with the unsupported field removed.
-    """
 
-    def _do(with_reasoning: bool, with_verbosity: bool, with_format: bool) -> str:
+  When `stage` is set, records token usage + latency to the active run's
+    token_usage.json (see token_usage.set_run).
+    """
+    t0 = time.monotonic()
+
+    def _do(with_reasoning: bool, with_verbosity: bool, with_format: bool) -> dict:
         payload: dict = {
             "model": model,
-            "input": _build_input(user, images),
+            "input": _build_input(user, images, image_types),
             "max_output_tokens": max_output_tokens,
         }
         if system:
@@ -187,7 +205,7 @@ def call_openai_responses(
         if text_cfg:
             payload["text"] = text_cfg
 
-        data = post_json(
+        return post_json(
             _RESPONSES_URL,
             payload,
             headers={
@@ -196,18 +214,27 @@ def call_openai_responses(
             },
             timeout=timeout,
         )
-        return _extract_output_text(data)
 
+    latency_ms = 0
     try:
-        return _do(with_reasoning=True, with_verbosity=True, with_format=True)
+        data = _do(with_reasoning=True, with_verbosity=True, with_format=True)
     except urllib.error.HTTPError as e:
         if e.code != 400:
+            if stage:
+                record_call(stage, "openai", model, latency_ms=int((time.monotonic() - t0) * 1000),
+                            effort=effort, error=str(e))
             raise
-        # Peel off the GPT-5-only knobs a legacy model might reject, then the
-        # json format hint, before giving up.
         try:
-            return _do(with_reasoning=False, with_verbosity=False, with_format=True)
+            data = _do(with_reasoning=False, with_verbosity=False, with_format=True)
         except urllib.error.HTTPError as e2:
             if e2.code != 400:
+                if stage:
+                    record_call(stage, "openai", model, latency_ms=int((time.monotonic() - t0) * 1000),
+                                effort=effort, error=str(e2))
                 raise
-            return _do(with_reasoning=False, with_verbosity=False, with_format=False)
+            data = _do(with_reasoning=False, with_verbosity=False, with_format=False)
+
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    if stage:
+        record_openai_response(stage, model, data, latency_ms, effort=effort)
+    return _extract_output_text(data)

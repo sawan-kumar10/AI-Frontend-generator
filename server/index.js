@@ -198,9 +198,9 @@ async function handleCreateJob(req, res) {
 
   const fileByField = {};
   for (const f of files) fileByField[f.name] = f;
-  if (!fileByField.repo || !fileByField.design_system || !fileByField.api) {
+  if (!fileByField.repo || !fileByField.design_system) {
     return sendJSON(res, 400, {
-      error: 'All three files are required: repo, design_system, and api reference.',
+      error: 'Required files: repo and design_system.',
     });
   }
 
@@ -212,16 +212,18 @@ async function handleCreateJob(req, res) {
 
   const repoPath = path.join(runUploadDir, fileByField.repo.filename);
   const dsPath = path.join(runUploadDir, fileByField.design_system.filename);
-  const apiPath = path.join(runUploadDir, fileByField.api.filename);
   fs.writeFileSync(repoPath, fileByField.repo.data);
   fs.writeFileSync(dsPath, fileByField.design_system.data);
-  fs.writeFileSync(apiPath, fileByField.api.data);
+
+  let apiPath = null;
+  if (fileByField.api) {
+    apiPath = path.join(runUploadDir, fileByField.api.filename);
+    fs.writeFileSync(apiPath, fileByField.api.data);
+  }
 
   const startBody = {
     repo_path: repoPath,
     design_system_path: dsPath,
-    api_path: apiPath,
-    api_format: fields.api_format || 'markdown',
     description,
     llm_provider: fields.llm_provider || 'auto',
     openai_model: fields.openai_model || 'gpt-4o',
@@ -229,6 +231,10 @@ async function handleCreateJob(req, res) {
     use_llm_coverage: fields.use_llm_coverage === 'on' || fields.use_llm_coverage === 'true',
     out_dir: runOutDir,
   };
+  if (apiPath) {
+    startBody.api_path = apiPath;
+    startBody.api_format = fields.api_format || 'markdown';
+  }
 
   const { status, body } = await orchRequest('POST', '/jobs', startBody);
   sendJSON(res, status, body || { error: 'no response from orchestrator' });

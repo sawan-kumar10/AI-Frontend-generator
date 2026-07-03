@@ -50,6 +50,16 @@ def _parse_request_fields(block: str) -> List[ApiField]:
     return fields
 
 
+from schemas.models import ApiManifest, ApiEndpoint
+
+
+def empty_api_manifest() -> ApiManifest:
+    """Used when no API reference file was uploaded."""
+    return ApiManifest(
+        notes=["No API reference file was provided — the UI will use inferred fields only."],
+    )
+
+
 def from_markdown(path: str) -> ApiManifest:
     with open(path, errors="ignore") as f:
         text = f.read()

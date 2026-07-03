@@ -39,7 +39,8 @@ from pydantic import BaseModel
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from orchestrator.graph import build_graph
-from orchestrator.generations import record_generation, list_generations, scan_history
+from orchestrator.generations import record_generation, list_generations, scan_history, read_preview_source
+from token_usage import set_run, load_usage
 from preview.preview_manager import PREVIEW
 from schemas.loaders import (
     context_bundle_from_dict, module_spec_from_dict, coverage_report_from_dict,
@@ -101,6 +102,9 @@ class JobManager:
     def _run(self, job_id: str, payload) -> None:
         """Background worker: run/resume the graph until it pauses or finishes."""
         job = self._jobs[job_id]
+        out_dir = job.get("out_dir")
+        if out_dir:
+            set_run(out_dir)
         job["running"] = True
         job["status"] = "running"
         # Clear the stale gate flags immediately: once the worker is running
@@ -166,59 +170,112 @@ class JobManager:
             snap = self._graph.get_state(self._config(job_id))
         return snap.values or {}
 
-    def _regenerate_worker(self, job_id: str, feedback: str) -> None:
+    def _edit_preview_worker(self, job_id: str, feedback: str, *, mode: str,
+                             reference_image_b64: Optional[str] = None,
+                             reference_image_type: str = "image/png") -> None:
+        """Re-run Stage 4 only — no ingest/plan/coverage/critique.
+
+        mode='modify'  — patch the current page from user instructions (required).
+        mode='regenerate' — fresh variation from scratch (feedback ignored).
+        """
         job = self._jobs[job_id]
         job["running"] = True
-        job["status"] = "regenerating"
+        job["status"] = "modifying" if mode == "modify" else "regenerating"
         try:
             values = self.values(job_id)
             bundle = context_bundle_from_dict(values["context_bundle"])
             spec = module_spec_from_dict(values["module_spec"])
             coverage = coverage_report_from_dict(values["coverage_report"])
             out_dir = values["out_dir"]
+            set_run(out_dir)
             run_id = os.path.basename(out_dir)
+            prior_code = read_preview_source(out_dir)
 
+            if mode == "modify":
+                instructions = (feedback or "").strip()
+                if not instructions and not (reference_image_b64 or "").strip():
+                    raise ValueError("modify requires text instructions and/or a reference screenshot")
+                if not prior_code.strip():
+                    raise ValueError("no preview source found to patch")
+                llm_stage = "editor"
+                gen_feedback = instructions or "Match the attached reference screenshot."
+                gen_prior = prior_code
+                variation = False
+                meta_source = "modify"
+            else:
+                llm_stage = "generator"
+                gen_feedback = None
+                gen_prior = None
+                variation = True
+                meta_source = "regenerate"
+
+            common = dict(
+                spec=spec, coverage=coverage, bundle=bundle, out_dir=out_dir,
+                provider=values.get("llm_provider", "auto"),
+                openai_model=values.get("openai_model", "gpt-4o"),
+                clarification=values.get("clarification") or {},
+                feedback=gen_feedback,
+                variation=variation,
+                prior_code=gen_prior,
+                llm_stage=llm_stage,
+                reference_image_b64=reference_image_b64 if mode == "modify" else None,
+                reference_image_type=reference_image_type if mode == "modify" else "image/png",
+                api_faithful=bool(values.get("api_enabled")),
+            )
             if GENERATOR_MODE == "html":
-                result = generate_html_preview(
-                    spec, coverage, bundle,
-                    out_dir=out_dir,
-                    provider=values.get("llm_provider", "auto"),
-                    openai_model=values.get("openai_model", "gpt-4o"),
-                    clarification=values.get("clarification") or {},
-                    feedback=feedback or None,
-                    variation=not bool(feedback),
-                )
+                result = generate_html_preview(**common)
             else:
                 result = generate_jsx_preview(
-                    spec, coverage, bundle,
-                    out_dir=out_dir,
+                    **common,
                     design_system_path=values.get("design_system_path"),
-                    provider=values.get("llm_provider", "auto"),
-                    openai_model=values.get("openai_model", "gpt-4o"),
-                    clarification=values.get("clarification") or {},
-                    feedback=feedback or None,
-                    variation=not bool(feedback),
                 )
+
             if result["status"] in PREVIEW_STATUSES:
                 entry = record_generation(out_dir, run_id, meta={
-                    "source": "regenerate",
-                    "feedback": feedback or "",
+                    "source": meta_source,
+                    "feedback": (feedback or "").strip(),
                     "status": result["status"],
+                    "llm_stage": llm_stage,
+                    "has_reference_image": bool((reference_image_b64 or "").strip()),
                 })
+                tag = "modify" if mode == "modify" else "regenerate"
                 job["log"] = list(job.get("log", [])) + [
                     "\n".join(result["log"]),
-                    f"[regenerate] saved generation v{entry['version']}"
-                    + (f" (feedback: {feedback})" if feedback else " (variation)"),
+                    f"[{tag}] saved generation v{entry['version']}"
+                    + (f" — {feedback[:120]}" if feedback and mode == "modify" else ""),
                 ]
                 job["status"] = "done"
             else:
                 job["status"] = "error"
-                job["error"] = result.get("error") or "regeneration failed"
+                job["error"] = result.get("error") or f"{mode} failed"
         except Exception as e:  # noqa: BLE001
             job["status"] = "error"
             job["error"] = f"{type(e).__name__}: {e}"
         finally:
             job["running"] = False
+
+    def modify(self, job_id: str, instructions: str,
+               reference_image_b64: Optional[str] = None,
+               reference_image_type: str = "image/png") -> None:
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job.get("running"):
+            raise RuntimeError("job is still processing")
+        values = self.values(job_id)
+        gen = values.get("generation") or {}
+        if gen.get("status") not in PREVIEW_STATUSES:
+            raise RuntimeError("nothing generated yet to modify")
+        threading.Thread(
+            target=self._edit_preview_worker,
+            args=(job_id, instructions),
+            kwargs={
+                "mode": "modify",
+                "reference_image_b64": reference_image_b64,
+                "reference_image_type": reference_image_type,
+            },
+            daemon=True,
+        ).start()
 
     def regenerate(self, job_id: str, feedback: str = "") -> None:
         job = self._jobs.get(job_id)
@@ -230,8 +287,13 @@ class JobManager:
         gen = values.get("generation") or {}
         if gen.get("status") not in PREVIEW_STATUSES:
             raise RuntimeError("nothing generated yet to regenerate")
-        threading.Thread(target=self._regenerate_worker,
-                         args=(job_id, feedback), daemon=True).start()
+        # Regenerate = fresh variation. Use POST /modify for targeted edits.
+        if (feedback or "").strip():
+            raise RuntimeError("use POST /modify for instruction-based edits; "
+                               "regenerate produces a fresh variation only")
+        threading.Thread(target=self._edit_preview_worker,
+                         args=(job_id, ""), kwargs={"mode": "regenerate"},
+                         daemon=True).start()
 
     def history(self, limit: int = 50) -> list:
         return scan_history(OUTPUTS_ROOT, limit=limit)
@@ -242,8 +304,12 @@ class JobManager:
             raise KeyError(job_id)
         artifacts: Dict[str, Any] = {}
         delivery = None
-        if not job.get("running"):
+        values: Dict[str, Any] = {}
+        try:
             values = self.values(job_id)
+        except Exception:
+            values = {}
+        if not job.get("running"):
             for key in ("context_bundle", "module_spec", "coverage_report",
                         "generation", "validation_report", "delivery"):
                 if values.get(key) is not None:
@@ -270,10 +336,13 @@ class JobManager:
         if not job.get("running"):
             generations = list_generations(job.get("out_dir", ""))
 
+        token_usage = load_usage(job.get("out_dir", ""))
+
         return {
             "job_id": job_id,
             "run_id": run_id,
             "status": job.get("status"),
+            "api_enabled": bool(values.get("api_enabled")),
             "current_stage": job.get("current_stage"),
             "awaiting_approval": job.get("awaiting_approval", False),
             "awaiting_clarification": job.get("awaiting_clarification", False),
@@ -286,6 +355,7 @@ class JobManager:
             "artifact_urls": artifact_urls,
             "preview_url": preview_url,
             "generations": generations,
+            "token_usage": token_usage,
             "preview": PREVIEW.status(job_id),
         }
 
@@ -374,7 +444,7 @@ app.add_middleware(
 class StartJobRequest(BaseModel):
     repo_path: str
     design_system_path: str
-    api_path: str
+    api_path: Optional[str] = None
     description: str
     api_format: str = "markdown"
     llm_provider: str = "auto"
@@ -402,6 +472,12 @@ class RegenerateRequest(BaseModel):
     feedback: str = ""
 
 
+class ModifyRequest(BaseModel):
+    instructions: str = ""
+    reference_image_b64: Optional[str] = None
+    reference_image_type: Optional[str] = "image/png"
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -409,11 +485,16 @@ def health():
 
 @app.post("/jobs")
 def create_job(req: StartJobRequest):
-    for label, p in (("repo", req.repo_path), ("design_system", req.design_system_path),
-                     ("api", req.api_path)):
+    for label, p in (("repo", req.repo_path), ("design_system", req.design_system_path)):
         if not Path(p).exists():
             raise HTTPException(400, f"{label} path does not exist: {p}")
-    job_id = MANAGER.start(req.model_dump())
+    if req.api_path and not Path(req.api_path).exists():
+        raise HTTPException(400, f"api path does not exist: {req.api_path}")
+    payload = req.model_dump()
+    payload["api_enabled"] = bool(req.api_path and Path(req.api_path).is_file())
+    if not payload.get("api_path"):
+        payload["api_path"] = ""
+    job_id = MANAGER.start(payload)
     return {"job_id": job_id, "status": "running"}
 
 
@@ -460,6 +541,22 @@ def regenerate(job_id: str, req: RegenerateRequest):
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"job_id": job_id, "status": "regenerating"}
+
+
+@app.post("/jobs/{job_id}/modify")
+def modify(job_id: str, req: ModifyRequest):
+    try:
+        MANAGER.modify(
+            job_id,
+            req.instructions,
+            reference_image_b64=req.reference_image_b64,
+            reference_image_type=req.reference_image_type or "image/png",
+        )
+    except KeyError:
+        raise HTTPException(404, "job not found")
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"job_id": job_id, "status": "modifying"}
 
 
 @app.get("/history")

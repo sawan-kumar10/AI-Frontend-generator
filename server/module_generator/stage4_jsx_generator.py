@@ -37,6 +37,9 @@ from schemas.models import ModuleSpec, CoverageReport, ContextBundle, VERDICT_DI
 # Reuse the LLM plumbing already used by the HTML generator.
 from stage4_html_generator import _resolve_llm, _call_llm
 from app_shell import resolve_active_group
+from section_tags import build_patch_block, apply_partial_merge, section_tag_instructions
+from vision_edit import vision_prompt_block, flatten_for_openai, flatten_for_anthropic
+from api_field_contract import build_api_ui_contract_block
 
 from dataclasses import asdict, is_dataclass
 
@@ -196,21 +199,33 @@ HARD RULES:
    the state to "loaded with data" so the preview shows the populated page.
 6. Interactions are client-side via React state: row click → populate a detail
    panel, tab switching, and a working search/status filter over the mock rows.
+7. Wrap EVERY spec section in stable markers using its `id`:
+   {/* SECTION: <section-id> */}
+   ...section JSX...
+   {/* END SECTION: <section-id> */}
+   Wrap PageHeader/Toolbar in {/* SECTION: page-chrome */} if they are outside
+   named spec sections.
 
 Respond with ONLY the raw JSX/JavaScript for the file. No markdown fences, no
 prose, no explanation.
 """
 
 
-def _clarification_block(clar: Dict[str, Any]) -> str:
-    if not clar:
+def _clarification_block(clar: Dict[str, Any], api_faithful: bool = False) -> str:
+    if not clar and not api_faithful:
         return ""
     module = clar.get("target_module") or ""
     ref = clar.get("reference_page") or ""
     depth = clar.get("functional_depth") or "functional"
     rules = (clar.get("module_rules") or "").strip()
-    lines = ["HUMAN CLARIFICATIONS (obey exactly):",
-             "- Backend/API wiring is OUT OF SCOPE — use mock data only."]
+    lines = ["HUMAN CLARIFICATIONS (obey exactly):"]
+    if api_faithful:
+        lines.append(
+            "- API-FAITHFUL MODE: every visible column/input MUST use field names from "
+            "the API contract below. Mock rows must use those exact keys."
+        )
+    else:
+        lines.append("- Backend/API wiring is OUT OF SCOPE — use mock data only.")
     if module:
         lines.append(f"- This page belongs to the '{module}' module; match that module's page layout and UX.")
     if ref:
@@ -263,20 +278,14 @@ def _page_type_block(spec: ModuleSpec) -> str:
     return ""
 
 
-def _patch_block(prior_code: Optional[str], feedback: Optional[str]) -> str:
-    if not prior_code:
-        return ""
-    fb = (feedback or "").strip() or "Improve fidelity to the requirements and design system."
-    return (
-        "=== REVISION MODE — PATCH THE EXISTING FILE ===\n"
-        "You are REVISING the component below. Apply ONLY the fixes listed, keep\n"
-        "everything that already works, and return the COMPLETE updated file\n"
-        "(same `Page` component, same imports style). Do NOT start over or drop\n"
-        "existing sections.\n"
-        f"FIXES TO APPLY:\n{fb}\n\n"
-        "--- CURRENT FILE ---\n"
-        f"{prior_code[:14000]}\n"
-        "--- END CURRENT FILE ---\n"
+def _patch_block(
+    prior_code: Optional[str],
+    feedback: Optional[str],
+    spec_sections: Optional[List[Any]] = None,
+    llm_stage: str = "generator",
+) -> str:
+    return build_patch_block(
+        prior_code, feedback, spec_sections, llm_stage=llm_stage, char_limit=14000
     )
 
 
@@ -284,7 +293,10 @@ def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: Conte
                        ds_root: str, manifest: Dict[str, Any],
                        clarification: Optional[Dict[str, Any]],
                        feedback: Optional[str], variation: bool,
-                       prior_code: Optional[str] = None) -> str:
+                       prior_code: Optional[str] = None,
+                       llm_stage: str = "generator",
+                       vision_block: str = "",
+                       api_contract_block: str = "") -> str:
     # Wired vs mock (informational only — no live calls are made).
     allowed, mocked = [], []
     for m in coverage.mappings:
@@ -316,10 +328,14 @@ def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: Conte
 
     docs = _component_docs(ds_root, manifest)
     names = _component_names(manifest)
-    clar_block = _clarification_block(clarification or {})
+    clar_block = _clarification_block(clarification or {}, api_faithful=bool(api_contract_block))
     regen_block = _regenerate_block(feedback, variation)
     page_type_block = _page_type_block(spec)
-    patch_block = _patch_block(prior_code, feedback)
+    patch_block = _patch_block(
+        prior_code, feedback, spec.sections, llm_stage=llm_stage
+    )
+    section_ids = [s.id for s in spec.sections]
+    tag_block = section_tag_instructions("jsx", section_ids) if not prior_code else ""
 
     # Most-relevant example page for THIS spec — a STRUCTURE reference only.
     from example_retriever import select_examples
@@ -356,6 +372,9 @@ Build the new page as a React component, indistinguishable from the app's pages.
 {regen_block}
 
 {patch_block}
+{vision_block}
+{api_contract_block}
+{tag_block}
 === DESIGN-SYSTEM PRIMITIVES available (import from '@design-system') ===
 Component names: {", ".join(names)}
 
@@ -629,6 +648,10 @@ def generate_jsx_preview(
     feedback: Optional[str] = None,
     variation: bool = False,
     prior_code: Optional[str] = None,
+    llm_stage: str = "generator",
+    reference_image_b64: Optional[str] = None,
+    reference_image_type: str = "image/png",
+    api_faithful: bool = False,
 ) -> Dict[str, Any]:
     """Generate a DS-faithful React page component + a build-free preview harness.
 
@@ -651,31 +674,59 @@ def generate_jsx_preview(
     log.append(f"[stage4-jsx] DS root: {ds_root} | namespace={namespace} | "
                f"{len(names)} components")
 
-    llm_cfg = _resolve_llm(provider, openai_model, stage="generator")
+    llm_cfg = _resolve_llm(provider, openai_model, stage=llm_stage)
     if llm_cfg is None:
         log.append("[stage4-jsx] No LLM key set — writing minimal fallback component.")
         code = _fallback_component(spec)
     else:
         provider_name, model, api_key, cfg = llm_cfg
         effort_note = f" effort={cfg.effort}" if cfg else ""
-        log.append(f"[stage4-jsx] calling {provider_name}/{model}{effort_note} for the React component…")
+        log.append(f"[stage4-jsx] calling {provider_name}/{model}{effort_note} "
+                   f"({llm_stage}) for the React component…")
         try:
+            vision_images = []
+            if llm_stage == "editor" and prior_code:
+                from vision_edit import prepare_vision_edit
+                vision_images, vlog = prepare_vision_edit(
+                    out_dir,
+                    reference_b64=reference_image_b64,
+                    reference_media_type=reference_image_type,
+                    capture_current=True,
+                )
+                log.extend(vlog)
+
+            api_block = build_api_ui_contract_block(spec, coverage, bundle) if api_faithful else ""
+            if api_faithful:
+                log.append("[stage4-jsx] API-faithful mode — UI fields must match API contract.")
+            vision_block = vision_prompt_block(vision_images, feedback or "") if vision_images else ""
             user_prompt = _build_user_prompt(spec, coverage, bundle, ds_root, manifest,
                                               clarification, feedback, variation,
-                                              prior_code=prior_code)
-            # Patch runs (prior_code present) want LOW temperature to refine, not
-            # resample; explicit variation wants HIGH; a first pass is moderate.
-            # (temperature only affects the Anthropic fallback — OpenAI GPT-5 uses
-            # reasoning effort/verbosity from the stage config instead.)
+                                              prior_code=prior_code, llm_stage=llm_stage,
+                                              vision_block=vision_block,
+                                              api_contract_block=api_block)
             if prior_code:
                 temperature = 0.2
             elif (feedback or variation):
                 temperature = 0.9
             else:
                 temperature = 0.5
-            raw = _call_llm(SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
-                            cfg=cfg, temperature=temperature)
+            oai_imgs, oai_mts = flatten_for_openai(vision_images) if vision_images else ([], [])
+            anthropic_imgs = flatten_for_anthropic(vision_images) if vision_images else None
+            raw = _call_llm(
+                SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
+                cfg=cfg, temperature=temperature, stage=llm_stage,
+                images=oai_imgs or None,
+                image_types=oai_mts or None,
+                vision_images=anthropic_imgs,
+            )
             code = _clean_code_fences(raw)
+            if prior_code:
+                try:
+                    code, merged_ids = apply_partial_merge(code, prior_code)
+                    if merged_ids:
+                        log.append(f"[stage4-jsx] merged targeted section(s): {', '.join(merged_ids)}")
+                except Exception as merge_err:  # noqa: BLE001
+                    log.append(f"[stage4-jsx] section merge skipped: {merge_err}")
         except Exception as e:  # noqa: BLE001
             log.append(f"[stage4-jsx] LLM call failed: {e} — writing fallback.")
             code = _fallback_component(spec)

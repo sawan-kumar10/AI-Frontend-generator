@@ -9,6 +9,7 @@ artifact handed to Stage 2.
 from __future__ import annotations
 import json
 from pathlib import Path
+from typing import Optional
 
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -18,6 +19,7 @@ from stage1_ingest.design_system_analyzer import analyze_design_system
 from stage1_ingest.api_analyzer import from_markdown as api_from_markdown
 from stage1_ingest.api_analyzer import from_openapi as api_from_openapi
 from stage1_ingest.api_analyzer import from_json_template as api_from_json_template
+from stage1_ingest.api_analyzer import empty_api_manifest
 
 _API_PARSERS = {
     "markdown": api_from_markdown,
@@ -26,7 +28,8 @@ _API_PARSERS = {
 }
 
 
-def build_context(repo_path: str, design_system_path: str, api_path: str,
+def build_context(repo_path: str, design_system_path: str,
+                   api_path: Optional[str] = None,
                    api_format: str = "markdown") -> ContextBundle:
     print(f"[stage1] analyzing repo: {repo_path}")
     repo_ctx = analyze_repo(repo_path)
@@ -38,9 +41,13 @@ def build_context(repo_path: str, design_system_path: str, api_path: str,
     print(f"[stage1]   -> tokens={len(ds_ctx.tokens)}, components={len(ds_ctx.components)}, "
           f"layout_patterns={ds_ctx.layout_patterns}")
 
-    print(f"[stage1] analyzing API reference: {api_path} (format={api_format})")
-    api_manifest = _API_PARSERS[api_format](api_path)
-    print(f"[stage1]   -> endpoints={len(api_manifest.endpoints)}, modules={len(api_manifest.modules)}")
+    if api_path and Path(api_path).is_file():
+        print(f"[stage1] analyzing API reference: {api_path} (format={api_format})")
+        api_manifest = _API_PARSERS[api_format](api_path)
+        print(f"[stage1]   -> endpoints={len(api_manifest.endpoints)}, modules={len(api_manifest.modules)}")
+    else:
+        print("[stage1] no API reference file — skipping API analysis (UI fields will be inferred).")
+        api_manifest = empty_api_manifest()
 
     bundle = ContextBundle(repo=repo_ctx, design_system=ds_ctx, api=api_manifest)
 

@@ -227,7 +227,7 @@ def _refine_with_llm(cov: MappingCoverage, endpoint: Optional[ApiEndpoint],
         call = lambda s, u: _call_openai(
             s, u, model=cfg.model, effort=cfg.effort,
             verbosity=cfg.verbosity, max_output_tokens=cfg.max_output_tokens,
-            timeout=cfg.timeout)
+            timeout=cfg.timeout, stage="coverage")
     else:
         return cov
 

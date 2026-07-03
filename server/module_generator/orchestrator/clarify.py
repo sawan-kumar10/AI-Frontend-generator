@@ -122,20 +122,28 @@ def detect_reference_pages(bundle: ContextBundle, limit: int = 25) -> List[Dict[
     return pages
 
 
-def build_clarification_options(bundle: ContextBundle) -> Dict[str, Any]:
+def build_clarification_options(bundle: ContextBundle,
+                                api_enabled: bool = True) -> Dict[str, Any]:
     """The full option set surfaced to the dashboard for the clarify step."""
-    return {
+    opts: Dict[str, Any] = {
         "modules": detect_modules(bundle),
         "reference_pages": detect_reference_pages(bundle),
-        "api_modes": [
-            {"value": "mock", "label": "Mock data / placeholders for now"},
-            {"value": "live", "label": "Wire to the backend APIs now"},
-        ],
         "functional_depths": [
             {"value": "ui_only", "label": "UI implementation only"},
             {"value": "functional", "label": "Fully functional (search, filters, pagination, actions)"},
         ],
+        "api_enabled": api_enabled,
     }
+    if api_enabled:
+        opts["api_modes"] = [
+            {"value": "mock", "label": "Mock data shaped like the API fields (recommended)"},
+            {"value": "live", "label": "Wire to the backend APIs now"},
+        ]
+    else:
+        opts["api_modes"] = [
+            {"value": "mock", "label": "Mock / inferred fields (no API file uploaded)"},
+        ]
+    return opts
 
 
 def default_clarification() -> Dict[str, Any]:

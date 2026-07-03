@@ -41,6 +41,7 @@ from stage3_coverage.coverage_agent import assess_coverage
 from stage4_html_generator import generate_html_preview
 from stage4_jsx_generator import generate_jsx_preview
 from stage4_generator.code_generator import generate_module
+from api_field_contract import api_is_enabled
 from stage4b_critic.visual_critic import critique_preview
 
 # Which Stage-4 preview mode to run: "jsx" (design-system React component, default)
@@ -50,6 +51,9 @@ GENERATOR_MODE = os.environ.get("MODGEN_GENERATOR", "jsx").strip().lower()
 # Preview statuses that mean "a previewable artifact exists → go straight to
 # deliver" (no build/validate loop). Covers both Stage-4 preview modes.
 PREVIEW_STATUSES = ("html_generated", "html_fallback", "jsx_generated", "jsx_fallback")
+# Placeholder pages produced when the LLM call fails — skip the expensive
+# critique retry loop (Phase 0 fail-fast).
+FALLBACK_STATUSES = ("html_fallback", "jsx_fallback")
 from stage5_validator.validator import run_validations
 from delivery.deliver import deliver_module
 from orchestrator.state import PipelineState
@@ -138,23 +142,29 @@ def _read_best_source(out_dir: str) -> str:
 # ---------------------------------------------------------------------------
 
 def ingest_node(state: PipelineState) -> dict:
+    api_path = state.get("api_path") or ""
     bundle = build_context(
         state["repo_path"], state["design_system_path"],
-        state["api_path"], state.get("api_format", "markdown"),
+        api_path if api_path else None,
+        state.get("api_format", "markdown"),
     )
+    enabled = api_is_enabled(bundle)
     payload = bundle.to_dict()
     _persist(state, "context_bundle.json", payload)
-    options = build_clarification_options(bundle)
+    options = build_clarification_options(bundle, api_enabled=enabled)
     _persist(state, "clarification_options.json", options)
+    ep_note = f"{len(payload['api']['endpoints'])} endpoints" if enabled else "no API file"
     return {
         "context_bundle": payload,
         "clarification_options": options,
+        "api_enabled": enabled,
         "current_stage": "clarify",
         "status": "running",
-        "log": _log(state, f"[stage1] ingested: {len(payload['api']['endpoints'])} endpoints, "
+        "log": _log(state, f"[stage1] ingested: {ep_note}, "
                            f"{len(payload['repo']['components'])} components | "
                            f"detected {len(options['modules'])} modules, "
-                           f"{len(options['reference_pages'])} candidate reference pages"),
+                           f"{len(options['reference_pages'])} candidate reference pages"
+                           + (" | API-faithful mode ON" if enabled else "")),
     }
 
 
@@ -206,6 +216,7 @@ def plan_node(state: PipelineState) -> dict:
         force_heuristic=state.get("force_heuristic", False),
         provider=state.get("llm_provider", "auto"),
         openai_model=state.get("openai_model", "gpt-4o"),
+        api_faithful=bool(state.get("api_enabled")),
     )
     payload = spec.to_dict()
     _persist(state, "module_spec.json", payload)
@@ -313,6 +324,7 @@ def generate_node(state: PipelineState) -> dict:
             feedback=critique_feedback,
             variation=False,
             prior_code=prior_code,
+            api_faithful=bool(state.get("api_enabled")),
         )
     else:
         result = generate_jsx_preview(
@@ -325,6 +337,7 @@ def generate_node(state: PipelineState) -> dict:
             feedback=critique_feedback,
             variation=False,
             prior_code=prior_code,
+            api_faithful=bool(state.get("api_enabled")),
         )
 
     status_val = "done" if result["status"] in PREVIEW_STATUSES else "error"
@@ -342,8 +355,16 @@ def generate_node(state: PipelineState) -> dict:
         except Exception as e:  # noqa: BLE001
             log_lines.append(f"[stage4] could not record generation history: {e}")
 
-    # After generating, go through render-and-critique before validate/deliver.
-    next_stage = "critique" if result["status"] in PREVIEW_STATUSES else "validate"
+    # After generating, go through render-and-critique before validate/deliver —
+    # unless we only have a placeholder fallback (fail-fast: no critique retries).
+    gen_status = result.get("status", "")
+    if gen_status in FALLBACK_STATUSES:
+        next_stage = "validate"
+        log_lines.append("[stage4] placeholder fallback — skipping critique loop (fail-fast).")
+    elif gen_status in PREVIEW_STATUSES:
+        next_stage = "critique"
+    else:
+        next_stage = "validate"
     return {
         "generation": result,
         "preview_html_path": result.get("preview_path"),
