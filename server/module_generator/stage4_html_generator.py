@@ -27,25 +27,38 @@ import sys
 sys.path.append(str(Path(__file__).resolve().parents[0]))
 from schemas.models import ModuleSpec, CoverageReport, ContextBundle, VERDICT_DIRECT, VERDICT_ADAPTER
 from http_util import post_json
+from llm import resolve_stage, call_openai_responses, StageLLM
 from component_kit import COMPONENT_KIT_CSS, component_cheatsheet
 from app_shell import APP_SHELL_CSS, wrap_in_shell, resolve_active_group
+
+from dataclasses import asdict, is_dataclass
+
+
+def asdict_or_dict(x):
+    """Serialize a dataclass (rich-spec sub-object) or pass through a plain dict."""
+    return asdict(x) if is_dataclass(x) else dict(x)
 
 
 # ---------------------------------------------------------------------------
 # LLM helpers
 # ---------------------------------------------------------------------------
 
-def _resolve_llm(provider: str, openai_model: str):
-    """Return (provider_name, model, api_key) or None."""
+def _resolve_llm(provider: str, openai_model: str, stage: str = "generator"):
+    """Return (provider_name, model, api_key, cfg) or None.
+
+    cfg is the resolved StageLLM (effort/verbosity/max tokens) for OpenAI, or
+    None for Anthropic. `stage` selects the per-stage model + reasoning config.
+    """
     has_anthropic = bool(os.environ.get("ANTHROPIC_API_KEY"))
     has_openai = bool(os.environ.get("OPENAI_API_KEY"))
 
     if provider == "anthropic" or (provider == "auto" and has_anthropic):
         if has_anthropic:
-            return "anthropic", "claude-sonnet-4-6", os.environ["ANTHROPIC_API_KEY"]
+            return "anthropic", "claude-sonnet-4-6", os.environ["ANTHROPIC_API_KEY"], None
     if provider == "openai" or (provider == "auto" and has_openai):
         if has_openai:
-            return "openai", openai_model or "gpt-4o", os.environ["OPENAI_API_KEY"]
+            cfg = resolve_stage(stage, openai_model)
+            return "openai", cfg.model, os.environ["OPENAI_API_KEY"], cfg
     return None
 
 
@@ -70,33 +83,24 @@ def _call_anthropic(system: str, user: str, api_key: str, model: str,
     return data["content"][0]["text"]
 
 
-def _call_openai(system: str, user: str, api_key: str, model: str,
-                 temperature: float = 0.7) -> str:
-    data = post_json(
-        "https://api.openai.com/v1/chat/completions",
-        {
-            "model": model,
-            "max_tokens": 16384,
-            "temperature": temperature,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        },
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "content-type": "application/json",
-        },
-        timeout=180,
-    )
-    return data["choices"][0]["message"]["content"]
-
-
 def _call_llm(system: str, user: str, provider_name: str, model: str, api_key: str,
-              temperature: float = 0.7) -> str:
+              cfg: Optional[StageLLM] = None, temperature: float = 0.7) -> str:
+    """Dispatch to the right provider.
+
+    Anthropic keeps the chat endpoint (temperature honoured). OpenAI goes through
+    the Responses API steered by reasoning effort + verbosity (temperature is
+    ignored by GPT-5 reasoning models, so we don't send it).
+    """
     if provider_name == "anthropic":
         return _call_anthropic(system, user, api_key, model, temperature)
-    return _call_openai(system, user, api_key, model, temperature)
+    return call_openai_responses(
+        system, user, api_key,
+        model=model,
+        effort=cfg.effort if cfg else None,
+        verbosity=cfg.verbosity if cfg else None,
+        max_output_tokens=cfg.max_output_tokens if cfg else 16384,
+        timeout=cfg.timeout if cfg else 240,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +255,8 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
                   bundle: ContextBundle,
                   clarification: Optional[Dict[str, Any]] = None,
                   feedback: Optional[str] = None,
-                  variation: bool = False) -> str:
+                  variation: bool = False,
+                  prior_code: Optional[str] = None) -> str:
     tokens = _design_tokens_by_category(bundle)
 
     allowed = []
@@ -277,6 +282,12 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
             "description": s.description,
             "design_components": s.design_components,
             "states": s.states,
+            "layout": s.layout,
+            "grouping": s.grouping,
+            "fields": [asdict_or_dict(f) for f in s.fields],
+            "interactions": [asdict_or_dict(i) for i in s.interactions],
+            "filters": [asdict_or_dict(fl) for fl in s.filters],
+            "summary_metrics": [asdict_or_dict(m) for m in s.summary_metrics],
         })
 
     ds = bundle.design_system
@@ -285,8 +296,12 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
     spec_payload = {
         "module_name": spec.module_name,
         "description": spec.description,
+        "page_type": spec.page_type,
+        "parent_entity": spec.parent_entity,
         "route": spec.routes[0].path if spec.routes else "/module",
         "sections": sections_info,
+        "business_rules": spec.business_rules,
+        "permissions": spec.permissions,
         "data_mappings": {"wired_to_api": allowed, "mock_data": mocked},
         "component_index": _component_specs(bundle),
     }
@@ -294,17 +309,69 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
     clar_block = _clarification_block(clarification or {})
     regen_block = _regenerate_block(feedback, variation)
 
+    # Page-type guardrails (fix for cloning a list-report's chrome onto a detail tab).
+    pt = (spec.page_type or "").strip().lower()
+    if pt == "entity-detail-tab":
+        ent = spec.parent_entity or "the parent record"
+        page_type_block = (
+            "PAGE-TYPE RULES — this is an ENTITY-DETAIL-TAB (a tab inside "
+            f"{ent}'s detail view), NOT a standalone report:\n"
+            f"- Open with {ent}'s detail context + a row of that record's SIBLING TABS, "
+            "with THIS tab active.\n"
+            "- DO NOT render a list-report toolbar: no date-range picker, no "
+            "'Manage Columns', no CSV/Excel/PDF export bar.\n"
+            "- Render EXACTLY ONE search input and ONE filter row — never two.\n"
+        )
+    elif pt in ("form", "wizard"):
+        page_type_block = ("PAGE-TYPE RULES — this is a FORM/WIZARD: a single focused form; "
+                           "no data-report toolbar or table unless required.\n")
+    else:
+        page_type_block = ""
+
+    patch_block = ""
+    if prior_code:
+        fb = (feedback or "").strip() or "Improve fidelity to the requirements and design system."
+        patch_block = (
+            "=== REVISION MODE — PATCH THE EXISTING PAGE ===\n"
+            "You are REVISING the page below. Apply ONLY the fixes listed, keep\n"
+            "everything that already works, and return the COMPLETE updated HTML\n"
+            "document. Do NOT start over or drop existing sections.\n"
+            f"FIXES TO APPLY:\n{fb}\n\n"
+            "--- CURRENT PAGE ---\n"
+            f"{prior_code[:16000]}\n"
+            "--- END CURRENT PAGE ---\n"
+        )
+
+    raw_req = (spec.raw_requirements or "").strip()
+    raw_block = ""
+    if raw_req:
+        raw_block = (
+            "=== ORIGINAL REQUIREMENTS (authoritative — satisfy EVERY point) ===\n"
+            f"{raw_req}\n\n"
+            "The structured spec below is a planning aid derived from these\n"
+            "requirements. Where the spec under-specifies something, the\n"
+            "requirements above win. Do not drop any requested action, filter,\n"
+            "grouping, state, or rule.\n"
+        )
+
     # Available token names (grouped) — for reference only; values are already
     # injected. This lets the model pick correct tokens for page-layout CSS.
     token_names = {cat: [t.split(":")[0] for t in items]
                    for cat, items in _design_tokens_by_category(bundle).items()}
-    example_html = (ds.example_html or "")[:8000]
+
+    # Retrieve the MOST RELEVANT example page for THIS spec (not a fixed default).
+    from example_retriever import select_examples
+    picks = select_examples(spec, bundle, k=1)
+    example_html = (picks[0].html if picks else (ds.example_html or ""))[:8000]
+    example_name = picks[0].name if picks else "example"
 
     example_block = ""
     if example_html:
         example_block = (
-            "=== EXAMPLE PAGE FROM THIS DESIGN SYSTEM (match its shell, density, "
-            "and visual language) ===\n"
+            f"=== REFERENCE PAGE FROM THIS DESIGN SYSTEM: '{example_name}' ===\n"
+            "Use it ONLY as a reference for the app shell, spacing, density, and\n"
+            "component/token vocabulary. Do NOT copy its columns, tabs, statuses,\n"
+            "or data — those come from the requirements/spec above.\n"
             f"{example_html}\n"
         )
 
@@ -312,10 +379,13 @@ def _build_prompt(spec: ModuleSpec, coverage: CoverageReport,
 Build the new page described below as if you were on the team that built the
 host application. It must be indistinguishable from the app's existing pages.
 
+{raw_block}
 {clar_block}
 
+{page_type_block}
 {regen_block}
 
+{patch_block}
 The design tokens and the component CSS kit are ALREADY injected into the page
 head. Do NOT paste tokens or redefine component styles. Build the page with
 PLAIN HTML using the component classes below.
@@ -337,19 +407,27 @@ Assembly rules:
 2. The global app shell (left sidebar + top bar) is injected around your output
    — DO NOT build a sidebar, logo, top bar, or logout button. Wrap the page in
    <div class="oc-page">; its FIRST child is a blue header
-   <div class="oc-pagehead"> (title on the left, optional primary action on the
-   right), followed by an <div class="oc-pagebody"> card holding toolbar + table,
-   then any further sections.
-3. Render EVERY section in the spec. Tables MUST contain AT LEAST 12 literal
-   <tr> data rows (not one row + a comment, not JS-generated) with realistic,
-   distinct data covering every referenced column. Detail/side panels: show a
-   selected state by default with realistic data.
-4. Filters (date range, status dropdown, search) with oc-field/oc-input where
-   the spec mentions them. KPIs with oc-statcard/oc-metric.
-5. Any extra page-layout CSS you add must use var(--token) values only (see the
-   token names above) — no hardcoded hex/px for colors, spacing, radii, shadows.
-6. Loading/empty states present but hidden. Vanilla JS: row click → populate the
-   detail panel, tab switching, and a working client-side filter.
+   <div class="oc-pagehead">. If page_type is "entity-detail-tab", that header
+   shows the parent_entity record's context plus a row of sibling tabs with THIS
+   page's tab active — NOT a standalone top-level report.
+3. Honor the spec's INTENT, not just its component list:
+   • Render each section per its `layout` — a "grouped-list" MUST show visibly
+     separated groups following `grouping` (e.g. overdue / due today / upcoming /
+     done), not one flat table.
+   • Implement every `interactions` action as a real control that performs its
+     `result` (vanilla JS + the already-present rows), collects its `inputs`
+     (e.g. a dialog), and respects its `guard` (disable/hide when not permitted).
+   • Render every `filters` control (working client-side) and every
+     `summary_metrics` tile; use the section `fields` as the columns.
+   • Reflect `business_rules` and `permissions` in behavior.
+   • Status/priority vocabularies, tabs, and columns come from the REQUIREMENTS
+     — never copy them from the EXAMPLE PAGE (it is only a style reference).
+4. Tables MUST contain AT LEAST 12 literal <tr> rows (not one row + a comment,
+   not JS-generated) with realistic, distinct data reflecting the described
+   domain and covering every referenced column.
+5. Any extra page-layout CSS you add must use var(--token) values only — no
+   hardcoded hex/px for colors, spacing, radii, shadows.
+6. Loading/empty states present but hidden. Vanilla JS for interactions.
 
 Output: raw HTML only, no markdown.
 """
@@ -501,6 +579,7 @@ def generate_html_preview(
     clarification: Optional[Dict[str, Any]] = None,
     feedback: Optional[str] = None,
     variation: bool = False,
+    prior_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Generate a standalone HTML preview page for the planned module.
@@ -518,7 +597,7 @@ def generate_html_preview(
     preview_dir.mkdir(parents=True, exist_ok=True)
     preview_path = str(preview_dir / "index.html")
 
-    llm_cfg = _resolve_llm(provider, openai_model)
+    llm_cfg = _resolve_llm(provider, openai_model, stage="generator")
 
     if llm_cfg is None:
         log.append("[stage4-html] No LLM key set — writing structural fallback preview.")
@@ -528,16 +607,25 @@ def generate_html_preview(
         return {"status": "html_fallback", "preview_path": preview_path,
                 "log": log, "error": None}
 
-    provider_name, model, api_key = llm_cfg
-    log.append(f"[stage4-html] calling {provider_name}/{model} to generate preview HTML…")
+    provider_name, model, api_key, cfg = llm_cfg
+    effort_note = f" effort={cfg.effort}" if cfg else ""
+    log.append(f"[stage4-html] calling {provider_name}/{model}{effort_note} to generate preview HTML…")
 
     try:
         user_prompt = _build_prompt(spec, coverage, bundle, clarification,
-                                    feedback=feedback, variation=variation)
-        # A little more randomness when regenerating so variations differ.
-        temperature = 0.9 if (feedback or variation) else 0.6
+                                    feedback=feedback, variation=variation,
+                                    prior_code=prior_code)
+        # Patch runs refine at low temperature; explicit variation samples high.
+        # (temperature only affects the Anthropic fallback path — OpenAI GPT-5
+        # models are steered by reasoning effort/verbosity from the stage config.)
+        if prior_code:
+            temperature = 0.2
+        elif (feedback or variation):
+            temperature = 0.9
+        else:
+            temperature = 0.6
         raw = _call_llm(SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
-                        temperature=temperature)
+                        cfg=cfg, temperature=temperature)
     except Exception as e:  # noqa: BLE001
         log.append(f"[stage4-html] LLM call failed: {e} — writing fallback.")
         html = _fallback_html(spec, coverage)

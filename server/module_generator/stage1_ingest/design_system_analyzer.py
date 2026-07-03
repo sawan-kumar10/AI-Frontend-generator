@@ -309,10 +309,14 @@ def _resolve_stylesheet(root: str, max_chars: int = 60000) -> str:
     return out[:max_chars]
 
 
-def _capture_example_html(root: str, max_chars: int = 12000) -> str:
-    """A real example page from the design system (for composition reference)."""
+def _capture_examples(root: str, max_examples: int = 8, max_chars: int = 12000) -> List["ExamplePage"]:
+    """Capture ALL real example pages/screens from the design system, each with
+    its manifest metadata, so Stage 4 can retrieve the most RELEVANT one for the
+    page being built (instead of always using the first). Fully DS-agnostic: it
+    reads whatever the imported manifest/kits expose."""
+    from schemas.models import ExamplePage
     root_p = Path(root)
-    # Prefer a manifest 'screen' starting point (e.g. connect-360 app shell).
+
     manifest = None
     for f in os.listdir(root):
         if f.endswith("_manifest.json") or f == "manifest.json":
@@ -322,23 +326,45 @@ def _capture_example_html(root: str, max_chars: int = 12000) -> str:
                 manifest = None
             break
 
-    candidates: List[Path] = []
+    examples: List[ExamplePage] = []
+    seen_paths = set()
+
+    def _add(path_str: str, name: str, section: str, subtitle: str, kind: str):
+        if not path_str:
+            return
+        p = (root_p / path_str)
+        rp = str(p)
+        if rp in seen_paths:
+            return
+        try:
+            if p.exists() and p.suffix.lower() in (".html", ".htm"):
+                html = p.read_text(errors="ignore")[:max_chars]
+                if html.strip():
+                    examples.append(ExamplePage(
+                        name=name or Path(path_str).stem, section=section or "",
+                        subtitle=subtitle or "", kind=kind or "screen",
+                        path=path_str, html=html))
+                    seen_paths.add(rp)
+        except Exception:
+            pass
+
     if manifest:
+        # Full app screens first (most useful as composition references).
         for sp in manifest.get("startingPoints", []) or []:
             if sp.get("kind") == "screen":
-                for key in ("previewPath", "path"):
-                    if sp.get(key):
-                        candidates.append(root_p / sp[key])
-    # Fallback: any ui_kits/**/index.html
-    candidates.extend(sorted(root_p.glob("ui_kits/**/index.html")))
+                _add(sp.get("previewPath") or sp.get("path"), sp.get("name", ""),
+                     sp.get("section", ""), sp.get("subtitle", ""), "screen")
+        # Then any manifest cards that point at HTML kits/screens.
+        for card in manifest.get("cards", []) or []:
+            _add(card.get("path"), card.get("name", ""), card.get("group", ""),
+                 card.get("subtitle", ""), "card")
 
-    for c in candidates:
-        try:
-            if c.exists():
-                return c.read_text(errors="ignore")[:max_chars]
-        except Exception:
-            continue
-    return ""
+    # Finally, any ui_kits/**/index.html not already captured.
+    for p in sorted(root_p.glob("ui_kits/**/index.html")):
+        rel = str(p.relative_to(root_p))
+        _add(rel, p.parent.name, "ui_kit", "", "kit")
+
+    return examples[:max_examples]
 
 
 def _capture_component_sources(root: str, components: List[DesignComponent],
@@ -390,7 +416,8 @@ def analyze_design_system(path: str) -> DesignSystemContext:
     # Capture the GLOBAL do-not-change layer verbatim so downstream stages can
     # reproduce the real look instead of guessing from token names alone.
     stylesheet = _resolve_stylesheet(root)
-    example_html = _capture_example_html(root)
+    examples = _capture_examples(root)
+    example_html = examples[0].html if examples else ""
     _capture_component_sources(root, components)
 
     notes = []
@@ -407,6 +434,8 @@ def analyze_design_system(path: str) -> DesignSystemContext:
         notes.append(f"Captured global stylesheet ({len(stylesheet)} chars) for verbatim reuse.")
     if any(c.source for c in components):
         notes.append("Captured real component source for faithful reproduction.")
+    if examples:
+        notes.append(f"Captured {len(examples)} example page(s) for relevance-based retrieval.")
 
     return DesignSystemContext(
         root=root,
@@ -418,6 +447,7 @@ def analyze_design_system(path: str) -> DesignSystemContext:
         notes=notes,
         stylesheet=stylesheet,
         example_html=example_html,
+        examples=examples,
     )
 
 

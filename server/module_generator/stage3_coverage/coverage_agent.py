@@ -222,7 +222,12 @@ def _refine_with_llm(cov: MappingCoverage, endpoint: Optional[ApiEndpoint],
     elif provider == "openai" or (provider == "auto" and has_openai):
         if not has_openai:
             return cov
-        call = lambda s, u: _call_openai(s, u, model=openai_model)
+        from llm import resolve_stage
+        cfg = resolve_stage("coverage", openai_model)
+        call = lambda s, u: _call_openai(
+            s, u, model=cfg.model, effort=cfg.effort,
+            verbosity=cfg.verbosity, max_output_tokens=cfg.max_output_tokens,
+            timeout=cfg.timeout)
     else:
         return cov
 

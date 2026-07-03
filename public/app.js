@@ -258,8 +258,8 @@ function radioValue(container, fallback) {
 function showClarify(options) {
   if (clarifyRendered) { clarifyOverlay.hidden = false; return; }
   const opts = options || {};
-  fillSelect(clModule, opts.modules, 'Select a module…');
-  fillSelect(clReference, opts.reference_pages, 'None / start fresh');
+  fillSelect(clModule, opts.modules, 'Auto — from my instruction');
+  fillSelect(clReference, opts.reference_pages, 'Auto — from my instruction');
   fillRadios(clApiMode, 'cl-api', opts.api_modes || [
     { value: 'mock', label: 'Mock data / placeholders for now' },
     { value: 'live', label: 'Wire to the backend APIs now' },
@@ -285,11 +285,6 @@ async function submitClarify() {
     functional_depth: radioValue(clDepth, 'functional'),
     module_rules: clRules.value.trim(),
   };
-  if (!answers.target_module) {
-    clarifyError.hidden = false;
-    clarifyError.textContent = 'Please select which module this page is for.';
-    return;
-  }
   clarifySubmit.disabled = true;
   try {
     const res = await fetch(`/api/jobs/${currentJobId}/clarify`, {

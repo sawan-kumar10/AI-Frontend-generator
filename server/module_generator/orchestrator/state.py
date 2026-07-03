@@ -41,6 +41,14 @@ class PipelineState(TypedDict, total=False):
     module_spec: Dict[str, Any]
     coverage_report: Dict[str, Any]
     generation: Dict[str, Any]             # Stage 4 result summary
+    critique_report: Dict[str, Any]        # Stage 4b render-and-critique verdict
+    critique_feedback: str                 # actionable feedback fed back to Stage 4 on a failed critique
+    critique_retry_count: int              # bounded generate<->critique loop
+    # keep-best-of-N + patch-on-retry (Fix #1)
+    best_score: int                        # highest critique score seen so far (default -1)
+    best_source: str                       # deliverable source of the best attempt (prior_code for patching)
+    best_feedback: str                     # critique feedback for the best attempt
+    patch_mode: bool                       # when True, generate patches best_source instead of regenerating
     validation_report: Dict[str, Any]      # Stage 5
     delivery: Dict[str, Any]               # delivery result
 

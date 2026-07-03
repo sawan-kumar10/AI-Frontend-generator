@@ -1,0 +1,27 @@
+# AI Module Generator — Python dependencies
+#
+# Stages 1-3 themselves use only the standard library (LLM calls in Stage 2/3
+# go through urllib), so the pipeline stays runnable with nothing installed.
+# The orchestrator + job API below add the only hard runtime dependencies.
+
+# --- Orchestrator + job API (Phase A) ---
+langgraph>=0.2.0
+langgraph-checkpoint-sqlite>=1.0.0
+fastapi>=0.110.0
+uvicorn>=0.29.0
+
+# --- Ranked repo map (Phase B: Stage 1 upgrade) ---
+# networkx is the only hard dep (PageRank). grep-ast + a tree-sitter language
+# pack are used opportunistically; the repo map falls back to a regex extractor
+# if the tree-sitter binding is missing/incompatible, so these are optional.
+networkx>=3.0
+grep-ast>=0.3.0
+tree-sitter>=0.21.0
+tree-sitter-language-pack>=0.2.0
+
+# --- Execution layer (Phase B: Stage 4 code-gen + Stage 5 validation) ---
+# The Stage 4 generator + Stage 5 validator use these when installed; the
+# nodes degrade gracefully (clear message) when they are absent or no LLM key
+# is set. Install to enable real generation:
+openhands-sdk>=1.20.0
+openhands-tools>=1.20.0

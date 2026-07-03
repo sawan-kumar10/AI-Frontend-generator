@@ -38,6 +38,13 @@ from schemas.models import ModuleSpec, CoverageReport, ContextBundle, VERDICT_DI
 from stage4_html_generator import _resolve_llm, _call_llm
 from app_shell import resolve_active_group
 
+from dataclasses import asdict, is_dataclass
+
+
+def asdict_or_dict(x):
+    """Serialize a dataclass (rich-spec sub-object) or pass through a plain dict."""
+    return asdict(x) if is_dataclass(x) else dict(x)
+
 
 # ---------------------------------------------------------------------------
 # Design-system runtime resolution (extracted folder, or re-extract the zip)
@@ -229,10 +236,55 @@ def _regenerate_block(feedback: Optional[str], variation: bool) -> str:
     return "\n".join(lines)
 
 
+def _page_type_block(spec: ModuleSpec) -> str:
+    """Structural guardrails that depend on WHAT KIND of page this is — the fix
+    for cloning a list-report's chrome onto a detail tab. Design-system agnostic."""
+    pt = (spec.page_type or "").strip().lower()
+    if pt == "entity-detail-tab":
+        ent = spec.parent_entity or "the parent record"
+        return (
+            "PAGE-TYPE RULES — this is an ENTITY-DETAIL-TAB (a tab inside "
+            f"{ent}'s detail view), NOT a standalone report:\n"
+            f"- Open with {ent}'s detail context + a row of that record's SIBLING TABS "
+            "(the parent entity's existing tabs), with THIS tab active.\n"
+            "- DO NOT render a list-report toolbar: no date-range picker, no "
+            "'Manage Columns', no CSV/Excel/PDF export bar. Those belong to list "
+            "reports, not a detail tab.\n"
+            "- Render EXACTLY ONE search input for this tab's content, and ONE "
+            "filter row. Never render two search boxes or two toolbars.\n"
+        )
+    if pt == "dashboard":
+        return ("PAGE-TYPE RULES — this is a DASHBOARD: lead with summary tiles and "
+                "visualizations; a filter row is fine; avoid a heavy data-export toolbar "
+                "unless the requirements ask for it.\n")
+    if pt == "form" or pt == "wizard":
+        return ("PAGE-TYPE RULES — this is a FORM/WIZARD: center a single focused form; "
+                "no data-report toolbar, no table unless the requirements ask for one.\n")
+    return ""
+
+
+def _patch_block(prior_code: Optional[str], feedback: Optional[str]) -> str:
+    if not prior_code:
+        return ""
+    fb = (feedback or "").strip() or "Improve fidelity to the requirements and design system."
+    return (
+        "=== REVISION MODE — PATCH THE EXISTING FILE ===\n"
+        "You are REVISING the component below. Apply ONLY the fixes listed, keep\n"
+        "everything that already works, and return the COMPLETE updated file\n"
+        "(same `Page` component, same imports style). Do NOT start over or drop\n"
+        "existing sections.\n"
+        f"FIXES TO APPLY:\n{fb}\n\n"
+        "--- CURRENT FILE ---\n"
+        f"{prior_code[:14000]}\n"
+        "--- END CURRENT FILE ---\n"
+    )
+
+
 def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: ContextBundle,
                        ds_root: str, manifest: Dict[str, Any],
                        clarification: Optional[Dict[str, Any]],
-                       feedback: Optional[str], variation: bool) -> str:
+                       feedback: Optional[str], variation: bool,
+                       prior_code: Optional[str] = None) -> str:
     # Wired vs mock (informational only — no live calls are made).
     allowed, mocked = [], []
     for m in coverage.mappings:
@@ -243,13 +295,22 @@ def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: Conte
     sections_info = [{
         "id": s.id, "name": s.name, "description": s.description,
         "design_components": s.design_components, "states": s.states,
+        "layout": s.layout, "grouping": s.grouping,
+        "fields": [asdict_or_dict(f) for f in s.fields],
+        "interactions": [asdict_or_dict(i) for i in s.interactions],
+        "filters": [asdict_or_dict(fl) for fl in s.filters],
+        "summary_metrics": [asdict_or_dict(m) for m in s.summary_metrics],
     } for s in spec.sections]
 
     spec_payload = {
         "module_name": spec.module_name,
         "description": spec.description,
+        "page_type": spec.page_type,
+        "parent_entity": spec.parent_entity,
         "route": spec.routes[0].path if spec.routes else "/module",
         "sections": sections_info,
+        "business_rules": spec.business_rules,
+        "permissions": spec.permissions,
         "data_points": {"prefer_these_fields": allowed, "also_mock": mocked},
     }
 
@@ -257,14 +318,44 @@ def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: Conte
     names = _component_names(manifest)
     clar_block = _clarification_block(clarification or {})
     regen_block = _regenerate_block(feedback, variation)
+    page_type_block = _page_type_block(spec)
+    patch_block = _patch_block(prior_code, feedback)
+
+    # Most-relevant example page for THIS spec — a STRUCTURE reference only.
+    from example_retriever import select_examples
+    _picks = select_examples(spec, bundle, k=1)
+    example_ref = ""
+    if _picks and _picks[0].html:
+        example_ref = (
+            f"=== STRUCTURE REFERENCE — nearest existing screen: '{_picks[0].name}' ===\n"
+            "Study its overall composition (header, toolbar, groups/sections, density)\n"
+            "as guidance for a page of this TYPE. Do NOT translate its markup verbatim\n"
+            "and do NOT copy its columns/tabs/statuses/data — build from the spec.\n"
+            f"{_picks[0].html[:5000]}\n"
+        )
+
+    raw_req = (spec.raw_requirements or "").strip()
+    raw_block = ""
+    if raw_req:
+        raw_block = (
+            "=== ORIGINAL REQUIREMENTS (authoritative — satisfy EVERY point) ===\n"
+            f"{raw_req}\n\n"
+            "The structured spec below is a planning aid derived from these\n"
+            "requirements. If anything is missing from the spec, the requirements\n"
+            "above win. Do not drop any requested action, filter, grouping, state,\n"
+            "or rule just because the spec under-specifies it.\n"
+        )
 
     return f"""\
 Build the new page as a React component, indistinguishable from the app's pages.
 
+{raw_block}
 {clar_block}
 
+{page_type_block}
 {regen_block}
 
+{patch_block}
 === DESIGN-SYSTEM PRIMITIVES available (import from '@design-system') ===
 Component names: {", ".join(names)}
 
@@ -274,19 +365,34 @@ Usage docs (authoritative — follow these props/variants):
 === SHELL KIT (import from '@design-system/shell') ===
 {SHELL_KIT_CHEATSHEET}
 
+{example_ref}
 === PAGE TO BUILD (spec) ===
 {json.dumps(spec_payload, indent=2)}
 
 Assembly:
 1. `Page` returns the page BODY only (do NOT render a Sidebar/TopBar/logo/logout —
    the app shell is provided around your component automatically). Start the body
-   with <PageHeader …/>.
-2. Render EVERY section in the spec. The main table MUST use <DataTable> with a
-   columns array + AT LEAST 12 literal mock row objects + a renderCell that uses
-   Badge/StatusPill/pill/Avatar/links for the right columns.
-3. Filters via Toolbar and/or <Input> primitives. KPIs via <StatCard>/<MetricTile>.
-   Detail panels via <Card> + <KeyValueRow> + tabs (PageHeader tabs or a local tab state).
-4. Wire client-side interactivity with useState (row select, tab switch, filter).
+   with <PageHeader …/>. Obey the PAGE-TYPE RULES above: an entity-detail-tab
+   opens with the parent record's context + sibling tabs and has NO report/export
+   toolbar and EXACTLY ONE search box.
+2. Honor the spec's INTENT, not just its components:
+   • Render every section using its `layout` (grouped-list ⇒ visibly separated
+     groups per `grouping`; table ⇒ <DataTable>; board/cards/detail/timeline likewise).
+   • Implement every `interactions` action as a real control (button/menu) that
+     performs its `result` via useState, collecting its `inputs` (e.g. a modal),
+     and respecting its `guard` (disable/hide when the guard fails).
+   • Render every `filters` control (wired client-side) and every `summary_metrics`
+     tile (via <StatCard>/<MetricTile>), and use the section `fields` as the columns.
+   • Reflect `business_rules` and `permissions` in behavior (e.g. never destroy
+     records a rule says to keep; gate actions a permission restricts).
+3. Mock data MUST reflect the described domain (real-sounding names/dates/values
+   for THIS product), never generic placeholders like "John Doe", "Jane Smith",
+   "example.com", "lorem", or 2023 dates. Provide enough rows to populate every
+   group/section meaningfully.
+4. Use the brand ACTION color token (e.g. --cta) for the primary action button
+   (e.g. "Add Task") — do NOT make the primary CTA blue.
+5. Status/priority vocabularies, tabs, and columns come from the REQUIREMENTS —
+   never copy them from the structure-reference screen of a different feature.
 
 Output: raw JSX only, no markdown.
 """
@@ -522,6 +628,7 @@ def generate_jsx_preview(
     clarification: Optional[Dict[str, Any]] = None,
     feedback: Optional[str] = None,
     variation: bool = False,
+    prior_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate a DS-faithful React page component + a build-free preview harness.
 
@@ -544,19 +651,30 @@ def generate_jsx_preview(
     log.append(f"[stage4-jsx] DS root: {ds_root} | namespace={namespace} | "
                f"{len(names)} components")
 
-    llm_cfg = _resolve_llm(provider, openai_model)
+    llm_cfg = _resolve_llm(provider, openai_model, stage="generator")
     if llm_cfg is None:
         log.append("[stage4-jsx] No LLM key set — writing minimal fallback component.")
         code = _fallback_component(spec)
     else:
-        provider_name, model, api_key = llm_cfg
-        log.append(f"[stage4-jsx] calling {provider_name}/{model} for the React component…")
+        provider_name, model, api_key, cfg = llm_cfg
+        effort_note = f" effort={cfg.effort}" if cfg else ""
+        log.append(f"[stage4-jsx] calling {provider_name}/{model}{effort_note} for the React component…")
         try:
             user_prompt = _build_user_prompt(spec, coverage, bundle, ds_root, manifest,
-                                              clarification, feedback, variation)
-            temperature = 0.9 if (feedback or variation) else 0.5
+                                              clarification, feedback, variation,
+                                              prior_code=prior_code)
+            # Patch runs (prior_code present) want LOW temperature to refine, not
+            # resample; explicit variation wants HIGH; a first pass is moderate.
+            # (temperature only affects the Anthropic fallback — OpenAI GPT-5 uses
+            # reasoning effort/verbosity from the stage config instead.)
+            if prior_code:
+                temperature = 0.2
+            elif (feedback or variation):
+                temperature = 0.9
+            else:
+                temperature = 0.5
             raw = _call_llm(SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
-                            temperature=temperature)
+                            cfg=cfg, temperature=temperature)
             code = _clean_code_fences(raw)
         except Exception as e:  # noqa: BLE001
             log.append(f"[stage4-jsx] LLM call failed: {e} — writing fallback.")

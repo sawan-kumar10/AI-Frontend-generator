@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Module Generator — Stages 1–3 + Coverage Gate</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="grain"></div>
+  <header class="top">
+    <div class="top-inner">
+      <div class="brand">
+        <span class="brand-mark">01→03</span>
+        <span class="brand-name">Module Generator</span>
+      </div>
+      <div class="top-right">
+        <span class="brand-sub">repo + design system + API docs → coverage gate</span>
+        <button type="button" id="history-btn" class="history-btn">History</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- History drawer -->
+  <div id="history-overlay" class="history-overlay" hidden>
+    <aside class="history-drawer" role="dialog" aria-modal="true" aria-labelledby="history-heading">
+      <div class="history-drawer-head">
+        <h2 id="history-heading">Generation history</h2>
+        <button type="button" id="history-close" class="history-close" aria-label="Close">×</button>
+      </div>
+      <p class="history-sub">Every past run that produced a page. Click to open its preview.</p>
+      <div id="history-list" class="history-list"></div>
+    </aside>
+  </div>
+
+  <main class="layout">
+    <section class="panel intake">
+      <div class="panel-head">
+        <h2>Inputs</h2>
+        <p>Upload the three sources Stage 1 ingests, then describe the new page Stage 2 should plan.</p>
+      </div>
+
+      <form id="generate-form">
+        <div class="field-group">
+          <label class="dropzone" for="repo-input" data-target="repo">
+            <span class="dz-index">A</span>
+            <span class="dz-title">Repository</span>
+            <span class="dz-hint">.zip of your codebase (routes, components, package.json)</span>
+            <span class="dz-file" data-filename-for="repo">No file selected</span>
+            <input type="file" id="repo-input" name="repo" accept=".zip" required />
+          </label>
+
+          <label class="dropzone" for="ds-input" data-target="design_system">
+            <span class="dz-index">B</span>
+            <span class="dz-title">Design system</span>
+            <span class="dz-hint">.zip of tokens + components</span>
+            <span class="dz-file" data-filename-for="design_system">No file selected</span>
+            <input type="file" id="ds-input" name="design_system" accept=".zip" required />
+          </label>
+
+          <label class="dropzone" for="api-input" data-target="api">
+            <span class="dz-index">C</span>
+            <span class="dz-title">API reference</span>
+            <span class="dz-hint">markdown, OpenAPI JSON, or the JSON template</span>
+            <span class="dz-file" data-filename-for="api">No file selected</span>
+            <input type="file" id="api-input" name="api" accept=".md,.json,.yaml,.yml,.txt" required />
+          </label>
+        </div>
+
+        <div class="row two">
+          <div class="control">
+            <label for="api-format">API reference format</label>
+            <select id="api-format" name="api_format">
+              <option value="markdown" selected>Markdown (API_REFERENCE.md style)</option>
+              <option value="json_template">JSON template</option>
+              <option value="openapi">OpenAPI / Swagger JSON</option>
+            </select>
+          </div>
+          <div class="control">
+            <label for="llm-provider">Stage 2 planner</label>
+            <select id="llm-provider" name="llm_provider">
+              <option value="auto" selected>Auto (env key, else heuristic fallback)</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="openai">OpenAI</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="dropzone" for="description-input" data-target="description_file">
+            <span class="dz-index">D</span>
+            <span class="dz-title">Page description (optional file)</span>
+            <span class="dz-hint">.txt or .md brief — upload instead of typing below</span>
+            <span class="dz-file" data-filename-for="description_file">No file selected</span>
+            <input type="file" id="description-input" accept=".txt,.md" />
+          </label>
+        </div>
+
+        <div class="control">
+          <label for="description">New page description</label>
+          <textarea id="description" name="description" rows="4"
+            placeholder="Add a Lead Engagement Analytics page at /reports/lead-engagement-analytics: table of leads with call and email activity, date-range filter, and a per-lead communication summary panel. Wire to GET /leads, GET /calls, GET /emails."></textarea>
+          <p class="dz-hint" id="description-hint">Type the brief here, or upload a .txt/.md file above — it will be loaded into this box and can still be edited.</p>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="heuristic" name="heuristic" />
+          <span>Force heuristic fallback (skip LLM call even if a key is set)</span>
+        </label>
+
+        <button type="submit" id="submit-btn" class="run-btn">
+          <span class="run-btn-label">Run pipeline</span>
+          <span class="run-btn-arrow">→</span>
+        </button>
+        <p id="form-error" class="form-error" hidden></p>
+      </form>
+    </section>
+
+    <section class="panel results" id="results-panel" hidden>
+      <div class="stage-track">
+        <div class="stage" id="stage-1">
+          <span class="stage-dot"></span>
+          <span class="stage-label">1 — Ingest</span>
+        </div>
+        <div class="stage-line"></div>
+        <div class="stage" id="stage-2">
+          <span class="stage-dot"></span>
+          <span class="stage-label">2 — Plan</span>
+        </div>
+        <div class="stage-line"></div>
+        <div class="stage" id="stage-3">
+          <span class="stage-dot"></span>
+          <span class="stage-label">3 — Coverage gate</span>
+        </div>
+      </div>
+
+      <div id="run-status" class="run-status" hidden>
+        <span class="run-status-spinner" aria-hidden="true"></span>
+        <div class="run-status-body">
+          <div class="run-status-stage" id="run-status-stage">Starting…</div>
+          <div class="run-status-detail" id="run-status-detail">Preparing pipeline run.</div>
+        </div>
+      </div>
+
+      <div id="summary" class="summary" hidden></div>
+
+      <!-- Stage 3 human-in-the-loop approval gate -->
+      <div id="gate" class="gate" hidden>
+        <div class="gate-head">
+          <span class="gate-badge">GATE</span>
+          <span id="gate-title">Coverage review — approval required before code generation</span>
+        </div>
+        <div id="gate-verdicts" class="gate-verdicts"></div>
+        <div id="gate-gaps" class="gate-gaps" hidden></div>
+        <div class="gate-actions">
+          <button type="button" id="approve-btn" class="gate-btn approve">Approve &amp; proceed</button>
+          <button type="button" id="revise-btn" class="gate-btn revise">Request changes</button>
+          <button type="button" id="reject-btn" class="gate-btn reject">Reject</button>
+        </div>
+        <div id="revise-box" class="revise-box" hidden>
+          <textarea id="revise-text" rows="3"
+            placeholder="Describe what to change (re-runs planning + coverage), e.g. 'drop the sentiment column, add a status filter'."></textarea>
+          <button type="button" id="revise-submit" class="gate-btn revise">Submit revision</button>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="coverage">coverage_report.json</button>
+        <button class="tab-btn" data-tab="spec">module_spec.json</button>
+        <button class="tab-btn" data-tab="bundle">context_bundle.json</button>
+        <button class="tab-btn" data-tab="validation">validation_report.json</button>
+        <button class="tab-btn" data-tab="log">run log</button>
+      </div>
+
+      <div class="tab-panes">
+        <pre class="tab-pane active" id="pane-coverage"></pre>
+        <pre class="tab-pane" id="pane-spec"></pre>
+        <pre class="tab-pane" id="pane-bundle"></pre>
+        <pre class="tab-pane" id="pane-validation"></pre>
+        <pre class="tab-pane" id="pane-log"></pre>
+      </div>
+
+      <div class="downloads" id="downloads"></div>
+
+      <!-- Post-approval delivery + preview -->
+      <div id="delivery" class="delivery" hidden>
+        <div class="delivery-head">Delivery &amp; preview</div>
+        <div id="delivery-info" class="delivery-info"></div>
+        <div class="delivery-actions">
+          <button type="button" id="preview-btn" class="gate-btn approve">Open preview</button>
+          <button type="button" id="regen-toggle" class="gate-btn revise" hidden>Regenerate</button>
+          <span id="preview-status" class="preview-status"></span>
+        </div>
+
+        <div id="regen-box" class="regen-box" hidden>
+          <textarea id="regen-text" rows="2"
+            placeholder="Optional: what should change? e.g. 'make the table denser, move filters into a toolbar, use card KPIs at the top'. Leave blank for a fresh variation."></textarea>
+          <button type="button" id="regen-submit" class="gate-btn approve">Generate new version →</button>
+        </div>
+
+        <div id="versions" class="versions" hidden></div>
+
+        <iframe id="preview-frame" class="preview-frame" hidden title="Module preview"></iframe>
+      </div>
+    </section>
+
+    <section class="panel results-empty" id="empty-panel">
+      <div class="empty-mark">⌁</div>
+      <p>Output appears here once the pipeline runs.<br />Stages 1–3 run, then pause at the coverage gate for your approval.</p>
+    </section>
+  </main>
+
+  <!-- Clarifying-questions modal (shown after ingest, before planning) -->
+  <div id="clarify-overlay" class="clarify-overlay" hidden>
+    <div class="clarify-modal" role="dialog" aria-modal="true" aria-labelledby="clarify-heading">
+      <div class="clarify-head">
+        <span class="clarify-badge">STEP</span>
+        <h2 id="clarify-heading">A few questions before I build the page</h2>
+      </div>
+      <p class="clarify-sub">These are pre-filled from your codebase so the new page matches the
+        product's design, module structure, and conventions.</p>
+
+      <div class="clarify-field">
+        <label for="cl-module">Which module is this page for?</label>
+        <select id="cl-module"></select>
+        <span class="clarify-hint">Matches the layout, styling, and UX of similar pages in that module.</span>
+      </div>
+
+      <div class="clarify-field">
+        <label for="cl-reference">Reference page to mirror</label>
+        <select id="cl-reference"></select>
+        <span class="clarify-hint">An existing page with a similar workflow/structure to use as the primary reference.</span>
+      </div>
+
+      <div class="clarify-field">
+        <label>Should the page connect to backend APIs now?</label>
+        <div class="clarify-radios" id="cl-api-mode"></div>
+      </div>
+
+      <div class="clarify-field">
+        <label>How functional should the interactions be?</label>
+        <div class="clarify-radios" id="cl-depth"></div>
+      </div>
+
+      <div class="clarify-field">
+        <label for="cl-rules">Module-specific components or business rules? <span class="clarify-optional">(optional)</span></label>
+        <textarea id="cl-rules" rows="3"
+          placeholder="e.g. use the shared StatusPill for lead status; owner names come from the Owners lookup; respect the 25-row default page size."></textarea>
+      </div>
+
+      <div class="clarify-actions">
+        <button type="button" id="clarify-submit" class="gate-btn approve">Continue to planning →</button>
+        <span id="clarify-error" class="form-error" hidden></span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

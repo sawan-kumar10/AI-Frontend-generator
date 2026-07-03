@@ -74,6 +74,20 @@ class DesignComponent:
 
 
 @dataclass
+class ExamplePage:
+    """One real example page/screen from the design system, kept with its
+    metadata so a retriever can pick the most RELEVANT example for a given
+    request instead of always using the first one. Design-system agnostic:
+    metadata comes from whatever manifest/kit the imported DS ships."""
+    name: str = ""          # e.g. "Connect 360 — Reporting & CRM Portal"
+    section: str = ""       # manifest section/group ("Connect 360", "Email", ...)
+    subtitle: str = ""      # short description from the manifest
+    kind: str = "screen"    # screen | kit | card
+    path: str = ""          # source path within the DS
+    html: str = ""          # captured markup (truncated)
+
+
+@dataclass
 class DesignSystemContext:
     """What Stage 1's Design System Agent produces."""
     root: str
@@ -87,7 +101,10 @@ class DesignSystemContext:
     # the full token/base stylesheet (colors, typography, spacing, radii,
     # shadows, base element styles) and a real example page for composition.
     stylesheet: str = ""
-    example_html: str = ""
+    example_html: str = ""      # kept for back-compat (== examples[0].html if any)
+    # ALL captured example pages, with metadata, so Stage 4 can retrieve the
+    # most relevant one(s) for the page being built rather than a fixed default.
+    examples: List[ExamplePage] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -167,6 +184,45 @@ class ContextBundle:
 # Stage 2 — Module Spec
 # ---------------------------------------------------------------------------
 
+# --- Rich, domain-agnostic building blocks a section can carry -------------
+# These let the spec preserve WHAT the page must DO (not just which components
+# it names), so the requirement's intent survives into Stage 4. All fields are
+# optional with safe defaults, so older specs / the heuristic planner still
+# construct a valid UISection. Nothing here is design-system or product specific.
+
+@dataclass
+class FieldSpec:
+    """A concrete piece of data a section shows or collects."""
+    name: str
+    label: str = ""
+    kind: str = "text"   # text | number | date | datetime | status | priority | user | currency | link | badge
+
+
+@dataclass
+class InteractionSpec:
+    """A user action the section supports (create/edit/complete/cancel/...)."""
+    action: str                                   # verb slug: "create", "complete", "cancel", "reassign", ...
+    label: str = ""                               # button/menu label ("Mark complete")
+    inputs: List[str] = field(default_factory=list)  # fields the action collects ("outcome note", "reason")
+    result: str = ""                              # post-condition ("status -> completed; outcome stored")
+    guard: str = ""                               # precondition / permission ("owner or manager only")
+
+
+@dataclass
+class FilterSpec:
+    """A control that narrows what the section displays."""
+    field: str
+    control: str = "select"   # select | search | date-range | toggle | multiselect
+    options_hint: str = ""    # where options come from ("assignees", "High/Medium/Low", "Open/Overdue/Done")
+
+
+@dataclass
+class SummaryMetricSpec:
+    """A KPI/summary tile derived from the section's data."""
+    label: str
+    value_hint: str = ""      # how it's computed ("count of open tasks", "count past due")
+
+
 @dataclass
 class UISection:
     id: str
@@ -174,6 +230,13 @@ class UISection:
     description: str
     design_components: List[str] = field(default_factory=list)  # ds component names to reuse
     states: List[str] = field(default_factory=list)  # loading | empty | error | success
+    # --- richer intent (optional; empty = "not specified") ---
+    layout: str = ""          # table | grouped-list | board | detail | form | cards | timeline
+    grouping: str = ""        # how rows are grouped, in plain words ("by due bucket: overdue/today/upcoming/done")
+    fields: List[FieldSpec] = field(default_factory=list)
+    interactions: List[InteractionSpec] = field(default_factory=list)
+    filters: List[FilterSpec] = field(default_factory=list)
+    summary_metrics: List[SummaryMetricSpec] = field(default_factory=list)
 
 
 @dataclass
@@ -201,15 +264,28 @@ class ModuleSpec:
     data_mappings: List[DataMapping] = field(default_factory=list)
     routes: List[RouteSpec] = field(default_factory=list)
     open_questions: List[str] = field(default_factory=list)
+    # --- page shape & rules (optional; empty = "not specified") ---
+    page_type: str = ""          # list | entity-detail-tab | dashboard | form | wizard | detail
+    parent_entity: str = ""      # for entity-detail-tab: whose detail this sits inside ("Lead", "Project")
+    business_rules: List[str] = field(default_factory=list)  # plain-language rules the page must enforce
+    permissions: List[str] = field(default_factory=list)     # who-can-do-what statements
+    # The ORIGINAL user requirement text, verbatim. Carried untouched so no
+    # downstream stage ever has to work from a lossy summary of what was asked.
+    raw_requirements: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "module_name": self.module_name,
             "description": self.description,
+            "page_type": self.page_type,
+            "parent_entity": self.parent_entity,
             "sections": [asdict(s) for s in self.sections],
             "data_mappings": [asdict(d) for d in self.data_mappings],
             "routes": [asdict(r) for r in self.routes],
+            "business_rules": self.business_rules,
+            "permissions": self.permissions,
             "open_questions": self.open_questions,
+            "raw_requirements": self.raw_requirements,
         }
 
     def save(self, path: str) -> None:

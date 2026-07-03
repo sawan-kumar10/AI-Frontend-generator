@@ -11,9 +11,10 @@ from typing import Dict, Any
 
 from schemas.models import (
     ContextBundle, RepoContext, DesignSystemContext, ApiManifest,
-    RouteInfo, ComponentInfo, DesignToken, DesignComponent,
+    RouteInfo, ComponentInfo, DesignToken, DesignComponent, ExamplePage,
     ApiEndpoint, ApiField,
     ModuleSpec, UISection, DataMapping, RouteSpec,
+    FieldSpec, InteractionSpec, FilterSpec, SummaryMetricSpec,
     CoverageReport, MappingCoverage, CoverageGap,
 )
 
@@ -31,6 +32,7 @@ def design_system_from_dict(d: Dict[str, Any]) -> DesignSystemContext:
         **d,
         "tokens": [DesignToken(**t) for t in d.get("tokens", [])],
         "components": [DesignComponent(**c) for c in d.get("components", [])],
+        "examples": [ExamplePage(**e) for e in d.get("examples", [])],
     })
 
 
@@ -58,14 +60,37 @@ def context_bundle_from_dict(d: Dict[str, Any]) -> ContextBundle:
     )
 
 
+def _ui_section_from_dict(s: Dict[str, Any]) -> UISection:
+    """Rebuild a UISection including its rich (optional) sub-objects. Tolerant of
+    older specs that only have id/name/description/design_components/states."""
+    return UISection(
+        id=s.get("id", ""),
+        name=s.get("name", ""),
+        description=s.get("description", ""),
+        design_components=s.get("design_components", []),
+        states=s.get("states", []),
+        layout=s.get("layout", ""),
+        grouping=s.get("grouping", ""),
+        fields=[FieldSpec(**f) for f in s.get("fields", [])],
+        interactions=[InteractionSpec(**i) for i in s.get("interactions", [])],
+        filters=[FilterSpec(**fl) for fl in s.get("filters", [])],
+        summary_metrics=[SummaryMetricSpec(**m) for m in s.get("summary_metrics", [])],
+    )
+
+
 def module_spec_from_dict(d: Dict[str, Any]) -> ModuleSpec:
     return ModuleSpec(
         module_name=d["module_name"],
         description=d.get("description", ""),
-        sections=[UISection(**s) for s in d.get("sections", [])],
+        sections=[_ui_section_from_dict(s) for s in d.get("sections", [])],
         data_mappings=[DataMapping(**m) for m in d.get("data_mappings", [])],
         routes=[RouteSpec(**r) for r in d.get("routes", [])],
         open_questions=d.get("open_questions", []),
+        page_type=d.get("page_type", ""),
+        parent_entity=d.get("parent_entity", ""),
+        business_rules=d.get("business_rules", []),
+        permissions=d.get("permissions", []),
+        raw_requirements=d.get("raw_requirements", ""),
     )
 
 

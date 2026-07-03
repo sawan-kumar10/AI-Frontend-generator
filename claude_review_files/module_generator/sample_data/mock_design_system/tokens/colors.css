@@ -1,0 +1,9 @@
+:root {
+  --color-primary: #2952E3;
+  --color-secondary: #6B7280;
+  --color-success: #16A34A;
+  --color-error: #DC2626;
+  --spacing-sm: 8px;
+  --spacing-md: 16px;
+  --radius-md: 8px;
+}
