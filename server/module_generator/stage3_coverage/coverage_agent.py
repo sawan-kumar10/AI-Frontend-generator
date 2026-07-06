@@ -102,19 +102,33 @@ def _endpoint_field_names(e: ApiEndpoint) -> List[str]:
     for coll in (e.request_fields, e.path_params, e.query_params):
         names.extend(f.name for f in coll)
     names.extend(e.data_touched)
+    try:
+        from api_field_contract import get_endpoint_output_fields
+        names.extend(f.name for f in get_endpoint_output_fields(e))
+    except ImportError:
+        pass
     return names
 
 
 def _field_is_covered(field_name: str, e: ApiEndpoint) -> bool:
     """
     True when the mapping's field plausibly appears in the endpoint's response
-    shape, request/query/path params, or the entities it touches.
+    shape, structured response_fields, request/query/path params, or data touched.
     """
     field_tokens = set(_tokenize(field_name))
     if not field_tokens:
         return False
 
-    # Response shape is a free-text/JSON-ish blob; substring match on tokens.
+    try:
+        from api_field_contract import get_endpoint_output_fields
+        for rf in get_endpoint_output_fields(e):
+            if field_tokens & set(_tokenize(rf.name)):
+                return True
+            if field_name == rf.name or field_name.endswith("." + rf.name.split(".")[-1]):
+                return True
+    except ImportError:
+        pass
+
     resp = (e.response_shape or "").lower()
     if field_tokens & set(_tokenize(resp)):
         return True

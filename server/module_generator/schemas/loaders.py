@@ -46,6 +46,7 @@ def api_from_dict(d: Dict[str, Any]) -> ApiManifest:
                 "path_params": [ApiField(**f) for f in e.get("path_params", [])],
                 "query_params": [ApiField(**f) for f in e.get("query_params", [])],
                 "headers": [ApiField(**f) for f in e.get("headers", [])],
+                "response_fields": [ApiField(**f) for f in e.get("response_fields", [])],
             })
             for e in d.get("endpoints", [])
         ],

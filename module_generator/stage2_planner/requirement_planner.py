@@ -167,25 +167,46 @@ def _condense_context_for_prompt(bundle: ContextBundle, max_endpoints: int = 120
     lines.append("")
 
     # --- API: candidate data sources, grouped by module ---
+    if not api.endpoints:
+        lines.append("API: (no reference file — infer reasonable fields from the description.)")
+        return "\n".join(lines)
     lines.append(f"API base_url: {api.base_url}, auth: {api.auth_scheme}")
     lines.append(f"API modules: {api.modules}")
-    lines.append("API endpoints (method, path, module, summary, key fields):")
+    try:
+        from api_field_contract import get_endpoint_input_fields, get_endpoint_output_fields
+    except ImportError:
+        get_endpoint_input_fields = get_endpoint_output_fields = None  # type: ignore
+    lines.append("API endpoints (method, path, module, summary, inputs, outputs):")
     for e in api.endpoints[:max_endpoints]:
-        field_names = [f.name for f in e.request_fields[:8]]
-        lines.append(f"  - {e.method} {e.path} [{e.module}] :: {e.summary[:140]} "
-                      f"| fields={field_names} | response={e.response_shape[:100]}")
+        if get_endpoint_output_fields:
+            inputs = [f"{f.name}({f.type}{',required' if f.required else ''})"
+                      for f in get_endpoint_input_fields(e)]
+            outputs = [f"{f.name}({f.type})" for f in get_endpoint_output_fields(e)]
+            lines.append(
+                f"  - {e.method} {e.path} [{e.module}] :: {(e.summary or '')[:120]}\n"
+                f"      inputs={inputs}\n"
+                f"      outputs={outputs}"
+            )
+        else:
+            field_names = [f.name for f in e.request_fields[:8]]
+            lines.append(f"  - {e.method} {e.path} [{e.module}] :: {e.summary[:140]} "
+                          f"| fields={field_names} | response={e.response_shape[:100]}")
     return "\n".join(lines)
 
 
 def _call_anthropic(system_prompt: str, user_prompt: str) -> str:
+    import time
     from http_util import post_json
+    from token_usage import record_anthropic_response
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         raise RuntimeError("ANTHROPIC_API_KEY not set")
 
+    model = "claude-sonnet-4-6"
+    t0 = time.monotonic()
     payload = {
-        "model": "claude-sonnet-4-6",
+        "model": model,
         "max_tokens": 4096,
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
@@ -199,49 +220,33 @@ def _call_anthropic(system_prompt: str, user_prompt: str) -> str:
             "anthropic-version": "2023-06-01",
         },
     )
+    record_anthropic_response("planner", model, data, int((time.monotonic() - t0) * 1000))
     text_blocks = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
     return "\n".join(text_blocks)
 
 
-def _call_openai(system_prompt: str, user_prompt: str, model: str = "gpt-4o") -> str:
-    import urllib.error
-    from http_util import post_json
+def _call_openai(system_prompt: str, user_prompt: str, model: Optional[str] = None,
+                 effort: Optional[str] = None, verbosity: Optional[str] = None,
+                 max_output_tokens: int = 8000, timeout: int = 120,
+                 stage: str = "planner") -> str:
+    from llm import resolve_stage, call_openai_responses
 
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY not set")
 
-    def _do_call(with_json_mode: bool) -> str:
-        payload = {
-            "model": model,
-            "max_tokens": 4096,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        if with_json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        data = post_json(
-            "https://api.openai.com/v1/chat/completions",
-            payload,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-        )
-        choices = data.get("choices", [])
-        if not choices:
-            raise RuntimeError(f"OpenAI returned no choices: {data}")
-        return choices[0]["message"]["content"]
+    # Default to the planner stage config when the caller doesn't specify.
+    if model is None:
+        cfg = resolve_stage("planner")
+        model, effort, verbosity, max_output_tokens, timeout = (
+            cfg.model, cfg.effort, cfg.verbosity, cfg.max_output_tokens, cfg.timeout)
 
-    try:
-        return _do_call(with_json_mode=True)
-    except urllib.error.HTTPError as e:
-        # Older / non-chat models may not support response_format=json_object; retry without it.
-        if e.code == 400:
-            return _do_call(with_json_mode=False)
-        raise
+    return call_openai_responses(
+        system_prompt, user_prompt, api_key,
+        model=model, effort=effort, verbosity=verbosity,
+        json_mode=True, max_output_tokens=max_output_tokens, timeout=timeout,
+        stage=stage,
+    )
 
 
 def _extract_json_object(raw: str) -> str:
@@ -316,44 +321,30 @@ def _parse_spec_json(raw: str) -> ModuleSpec:
 
 
 def _heuristic_fallback_plan(description: str, bundle: ContextBundle) -> ModuleSpec:
-    """No-LLM fallback: crude keyword matching so the pipeline is testable without an API key."""
-    api = bundle.api
-    words = set(re.findall(r"[a-zA-Z]{4,}", description.lower()))
+    """No-LLM fallback: keyword-match endpoints and seed fields from the API contract."""
+    from api_field_contract import enrich_module_spec_from_api, pick_relevant_endpoints
 
-    relevant_endpoints = [
-        e for e in api.endpoints
-        if any(w in e.path.lower() or w in e.summary.lower() or w in e.module.lower() for w in words)
-    ][:15]
+    api = bundle.api
+    relevant_endpoints = pick_relevant_endpoints(api, description) if api.endpoints else []
 
     module_name = re.sub(r"[^a-zA-Z0-9]+", "-", description.strip().split(".")[0].lower())[:40].strip("-") \
         or "new-module"
 
+    primary = relevant_endpoints[0] if relevant_endpoints else None
     section = UISection(
-        id="main-view",
-        name="Main View",
-        description=f"Heuristic placeholder section generated without an LLM call. "
-                     f"Raw description: {description[:200]}",
+        id="main-list",
+        name=primary.module if primary else "Main View",
+        description=(primary.summary if primary else f"Page for: {description[:200]}"),
         design_components=[c.name for c in bundle.design_system.components[:5]],
         states=["loading", "empty", "error", "success"],
+        layout="table",
     )
 
-    mappings = [
-        DataMapping(
-            ui_section_id="main-view",
-            entity=e.module,
-            field="(unspecified — heuristic match only)",
-            source_endpoint=e.id,
-            notes="Matched by keyword overlap with the description, not reasoned about. "
-                  "Re-run with ANTHROPIC_API_KEY set for a real plan.",
-        )
-        for e in relevant_endpoints
-    ]
-
-    return ModuleSpec(
+    spec = ModuleSpec(
         module_name=module_name,
         description=description,
         sections=[section],
-        data_mappings=mappings,
+        data_mappings=[],
         routes=[RouteSpec(path=f"/{module_name}", label=module_name.replace("-", " ").title(), parent_nav="")],
         raw_requirements=description,
         open_questions=[
@@ -364,9 +355,15 @@ def _heuristic_fallback_plan(description: str, bundle: ContextBundle) -> ModuleS
         ],
     )
 
+    if api.endpoints:
+        spec = enrich_module_spec_from_api(spec, bundle, description)
+
+    return spec
+
 
 def plan_module(description: str, bundle: ContextBundle, force_heuristic: bool = False,
-                 provider: str = "auto", openai_model: str = "gpt-4o") -> ModuleSpec:
+                 provider: str = "auto", openai_model: str = "gpt-4o",
+                 api_faithful: bool = False) -> ModuleSpec:
     """
     provider: "anthropic" | "openai" | "auto"
       "auto" uses Anthropic if ANTHROPIC_API_KEY is set, else OpenAI if
@@ -389,21 +386,36 @@ def plan_module(description: str, bundle: ContextBundle, force_heuristic: bool =
         if not has_openai:
             print("[stage2] provider=openai requested but OPENAI_API_KEY not set; falling back to heuristic planner.")
             return _heuristic_fallback_plan(description, bundle)
-        call = lambda sys_p, user_p: _call_openai(sys_p, user_p, model=openai_model)
-        label = f"OpenAI ({openai_model})"
+        from llm import resolve_stage
+        cfg = resolve_stage("planner", openai_model)
+        call = lambda sys_p, user_p: _call_openai(
+            sys_p, user_p, model=cfg.model, effort=cfg.effort,
+            verbosity=cfg.verbosity, max_output_tokens=cfg.max_output_tokens,
+            timeout=cfg.timeout)
+        label = f"OpenAI ({cfg.model}, effort={cfg.effort})"
     else:
         print("[stage2] No ANTHROPIC_API_KEY or OPENAI_API_KEY set; using heuristic fallback planner.")
         return _heuristic_fallback_plan(description, bundle)
 
     context_str = _condense_context_for_prompt(bundle)
     user_prompt = f"MODULE DESCRIPTION:\n{description}\n\nCONTEXT BUNDLE:\n{context_str}"
+    if api_faithful and bundle.api.endpoints:
+        from api_field_contract import build_endpoint_catalog, planner_api_faithful_addon
+        user_prompt += (
+            f"\n\nAPI ENDPOINT FIELD CATALOG:\n"
+            f"{json.dumps(build_endpoint_catalog(bundle.api), indent=2)}"
+        )
+        user_prompt += planner_api_faithful_addon()
     try:
         print(f"[stage2] calling {label}...")
         raw = call(SYSTEM_PROMPT, user_prompt)
         spec = _parse_spec_json(raw)
-        # Carry the full requirement text verbatim so Stage 4 never has to work
-        # from a lossy summary of what was asked.
         spec.raw_requirements = description
+        if api_faithful and bundle.api.endpoints:
+            from api_field_contract import enrich_module_spec_from_api
+            spec = enrich_module_spec_from_api(spec, bundle, description)
+            print(f"[stage2] API-faithful enrichment: {len(spec.sections[0].fields) if spec.sections else 0} "
+                  f"fields, {len(spec.data_mappings)} mappings")
         return spec
     except Exception as e:
         print(f"[stage2] LLM call failed ({e}); falling back to heuristic planner.")

@@ -172,11 +172,25 @@ def _condense_context_for_prompt(bundle: ContextBundle, max_endpoints: int = 120
         return "\n".join(lines)
     lines.append(f"API base_url: {api.base_url}, auth: {api.auth_scheme}")
     lines.append(f"API modules: {api.modules}")
-    lines.append("API endpoints (method, path, module, summary, key fields):")
+    try:
+        from api_field_contract import get_endpoint_input_fields, get_endpoint_output_fields
+    except ImportError:
+        get_endpoint_input_fields = get_endpoint_output_fields = None  # type: ignore
+    lines.append("API endpoints (method, path, module, summary, inputs, outputs):")
     for e in api.endpoints[:max_endpoints]:
-        field_names = [f.name for f in e.request_fields[:8]]
-        lines.append(f"  - {e.method} {e.path} [{e.module}] :: {e.summary[:140]} "
-                      f"| fields={field_names} | response={e.response_shape[:100]}")
+        if get_endpoint_output_fields:
+            inputs = [f"{f.name}({f.type}{',required' if f.required else ''})"
+                      for f in get_endpoint_input_fields(e)]
+            outputs = [f"{f.name}({f.type})" for f in get_endpoint_output_fields(e)]
+            lines.append(
+                f"  - {e.method} {e.path} [{e.module}] :: {(e.summary or '')[:120]}\n"
+                f"      inputs={inputs}\n"
+                f"      outputs={outputs}"
+            )
+        else:
+            field_names = [f.name for f in e.request_fields[:8]]
+            lines.append(f"  - {e.method} {e.path} [{e.module}] :: {e.summary[:140]} "
+                          f"| fields={field_names} | response={e.response_shape[:100]}")
     return "\n".join(lines)
 
 
@@ -307,44 +321,30 @@ def _parse_spec_json(raw: str) -> ModuleSpec:
 
 
 def _heuristic_fallback_plan(description: str, bundle: ContextBundle) -> ModuleSpec:
-    """No-LLM fallback: crude keyword matching so the pipeline is testable without an API key."""
-    api = bundle.api
-    words = set(re.findall(r"[a-zA-Z]{4,}", description.lower()))
+    """No-LLM fallback: keyword-match endpoints and seed fields from the API contract."""
+    from api_field_contract import enrich_module_spec_from_api, pick_relevant_endpoints
 
-    relevant_endpoints = [
-        e for e in api.endpoints
-        if any(w in e.path.lower() or w in e.summary.lower() or w in e.module.lower() for w in words)
-    ][:15]
+    api = bundle.api
+    relevant_endpoints = pick_relevant_endpoints(api, description) if api.endpoints else []
 
     module_name = re.sub(r"[^a-zA-Z0-9]+", "-", description.strip().split(".")[0].lower())[:40].strip("-") \
         or "new-module"
 
+    primary = relevant_endpoints[0] if relevant_endpoints else None
     section = UISection(
-        id="main-view",
-        name="Main View",
-        description=f"Heuristic placeholder section generated without an LLM call. "
-                     f"Raw description: {description[:200]}",
+        id="main-list",
+        name=primary.module if primary else "Main View",
+        description=(primary.summary if primary else f"Page for: {description[:200]}"),
         design_components=[c.name for c in bundle.design_system.components[:5]],
         states=["loading", "empty", "error", "success"],
+        layout="table",
     )
 
-    mappings = [
-        DataMapping(
-            ui_section_id="main-view",
-            entity=e.module,
-            field="(unspecified — heuristic match only)",
-            source_endpoint=e.id,
-            notes="Matched by keyword overlap with the description, not reasoned about. "
-                  "Re-run with ANTHROPIC_API_KEY set for a real plan.",
-        )
-        for e in relevant_endpoints
-    ]
-
-    return ModuleSpec(
+    spec = ModuleSpec(
         module_name=module_name,
         description=description,
         sections=[section],
-        data_mappings=mappings,
+        data_mappings=[],
         routes=[RouteSpec(path=f"/{module_name}", label=module_name.replace("-", " ").title(), parent_nav="")],
         raw_requirements=description,
         open_questions=[
@@ -354,6 +354,11 @@ def _heuristic_fallback_plan(description: str, bundle: ContextBundle) -> ModuleS
             "Set a key in app/.env and re-run for a properly reasoned module spec.",
         ],
     )
+
+    if api.endpoints:
+        spec = enrich_module_spec_from_api(spec, bundle, description)
+
+    return spec
 
 
 def plan_module(description: str, bundle: ContextBundle, force_heuristic: bool = False,
@@ -405,9 +410,12 @@ def plan_module(description: str, bundle: ContextBundle, force_heuristic: bool =
         print(f"[stage2] calling {label}...")
         raw = call(SYSTEM_PROMPT, user_prompt)
         spec = _parse_spec_json(raw)
-        # Carry the full requirement text verbatim so Stage 4 never has to work
-        # from a lossy summary of what was asked.
         spec.raw_requirements = description
+        if api_faithful and bundle.api.endpoints:
+            from api_field_contract import enrich_module_spec_from_api
+            spec = enrich_module_spec_from_api(spec, bundle, description)
+            print(f"[stage2] API-faithful enrichment: {len(spec.sections[0].fields) if spec.sections else 0} "
+                  f"fields, {len(spec.data_mappings)} mappings")
         return spec
     except Exception as e:
         print(f"[stage2] LLM call failed ({e}); falling back to heuristic planner.")

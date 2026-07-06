@@ -189,6 +189,63 @@ def from_openapi(path: str) -> ApiManifest:
     return ApiManifest(base_url=base_url, endpoints=endpoints, modules=sorted(modules))
 
 
+def _infer_json_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "unknown"
+
+
+def _fields_from_example_value(
+    value: Any,
+    prefix: str = "",
+    depth: int = 0,
+    out: Optional[List[ApiField]] = None,
+) -> List[ApiField]:
+    """Walk an example JSON value and collect ApiField entries (one level of nesting)."""
+    if out is None:
+        out = []
+    if depth > 2:
+        return out
+
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in ("success", "code", "message", "status", "count", "errors"):
+                continue
+            name = f"{prefix}.{key}" if prefix else key
+            ftype = _infer_json_type(child)
+            if name not in {f.name for f in out}:
+                out.append(ApiField(name=name, type=ftype, required=False, description=""))
+            if isinstance(child, list) and child and isinstance(child[0], dict):
+                _fields_from_example_value(child[0], name, depth + 1, out)
+            elif isinstance(child, dict) and depth < 2:
+                _fields_from_example_value(child, name, depth + 1, out)
+    elif isinstance(value, list) and value:
+        _fields_from_example_value(value[0], prefix, depth + 1, out)
+    return out
+
+
+def _parse_example_response_fields(example: Any) -> List[ApiField]:
+    """Extract displayable fields from exampleSuccessResponse (envelope-aware)."""
+    if not isinstance(example, dict):
+        return []
+    data = example.get("data")
+    if isinstance(data, list) and data:
+        return _fields_from_example_value(data[0])
+    if isinstance(data, dict):
+        return _fields_from_example_value(data)
+    return _fields_from_example_value(example)
+
+
 def from_json_template(path: str) -> ApiManifest:
     """
     Parses the structured API_REFERENCE_TEMPLATE.json schema — a richer,
@@ -239,6 +296,15 @@ def from_json_template(path: str) -> ApiManifest:
             if isinstance(response, (dict, list)):
                 response = json.dumps(response)
 
+            example = ep.get("exampleSuccessResponse")
+            example_response = ""
+            response_fields: List[ApiField] = []
+            if isinstance(example, dict) and example:
+                example_response = json.dumps(example)
+                response_fields = _parse_example_response_fields(example)
+                if not response and example:
+                    response = example_response
+
             data_touched = ep.get("dataTouched", []) or []
             if isinstance(data_touched, str):
                 data_touched = [data_touched]
@@ -255,6 +321,8 @@ def from_json_template(path: str) -> ApiManifest:
                 query_params=parse_field_list(ep.get("query")),
                 headers=parse_field_list(ep.get("headers")),
                 response_shape=str(response) if response else "",
+                response_fields=response_fields,
+                example_response=example_response,
                 http_status=ep.get("httpStatus"),
                 data_touched=list(data_touched),
             ))

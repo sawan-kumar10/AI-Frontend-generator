@@ -132,6 +132,10 @@ class ApiEndpoint:
     query_params: List[ApiField] = field(default_factory=list)
     headers: List[ApiField] = field(default_factory=list)
     response_shape: str = ""
+    # Structured output fields parsed from exampleSuccessResponse / response docs.
+    response_fields: List[ApiField] = field(default_factory=list)
+    # Full example success payload (JSON string) for mock data and codegen.
+    example_response: str = ""
     http_status: Optional[int] = None
     errors: List[str] = field(default_factory=list)
     data_touched: List[str] = field(default_factory=list)
