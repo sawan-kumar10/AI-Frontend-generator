@@ -22,7 +22,7 @@ folded into feedback).
 
 from __future__ import annotations
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from schemas.models import ModuleSpec, ContextBundle
 
@@ -71,12 +71,24 @@ def _present(label: str, src: str) -> bool:
     return any(c in src for c in candidates)
 
 
-def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[str, List[str]]:
-    hard: List[str] = []
-    soft: List[str] = []
+def _collect_findings(source: str, spec: ModuleSpec, bundle: ContextBundle) -> List[Dict[str, Any]]:
+    """The single source of truth for every lint check.
+
+    Returns an ordered list of findings, each:
+        {"level": "hard"|"soft", "section_id": <str|None>, "message": <str>}
+
+    `section_id` is the spec section (or the special "page-chrome" region) the
+    finding belongs to, or None when it is page-global (e.g. placeholder data).
+    Both `lint_source` (the critic gate) and `lint_findings` (the agentic repair
+    loop) are derived from this, so their verdicts can never drift apart.
+    """
+    findings: List[Dict[str, Any]] = []
     src = _low(source or "")
     if not src.strip():
-        return {"hard": [], "soft": []}
+        return findings
+
+    def add(level: str, section_id: Optional[str], message: str) -> None:
+        findings.append({"level": level, "section_id": section_id, "message": message})
 
     page_type = _low(spec.page_type)
 
@@ -85,7 +97,8 @@ def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[st
         if _low(s.layout) == "grouped-list" and s.grouping:
             for label in _grouping_labels(s.grouping):
                 if not _present(label, src):
-                    hard.append(f"Missing group header for '{label}' (section '{s.name}' is a grouped list).")
+                    add("hard", s.id,
+                        f"Missing group header for '{label}' (section '{s.name}' is a grouped list).")
 
     # --- 2. Required interactions/actions ---
     for s in spec.sections:
@@ -97,16 +110,16 @@ def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[st
             if not hit and action in ("add", "create"):
                 hit = ("add " in src) or ("create" in src) or ("new " in src)
             if not hit:
-                hard.append(f"Missing action control: '{it.label or it.action}'.")
+                add("hard", s.id, f"Missing action control: '{it.label or it.action}'.")
 
     # --- 3. Filters present and not duplicated ---
-    filters = [f for s in spec.sections for f in s.filters]
-    for f in filters:
-        if _low(f.control) == "search":
-            continue  # handled by the search-box check below
-        field = _low(f.field)
-        if field and field not in src:
-            soft.append(f"Filter for '{f.field}' not clearly present.")
+    for s in spec.sections:
+        for f in s.filters:
+            if _low(f.control) == "search":
+                continue  # handled by the search-box check below
+            field = _low(f.field)
+            if field and field not in src:
+                add("soft", s.id, f"Filter for '{f.field}' not clearly present.")
     # duplicate search boxes → the double-toolbar tell. Count DISTINCT search
     # inputs (a single input matching both type=search and a search placeholder
     # must not be double-counted).
@@ -118,7 +131,7 @@ def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[st
         msg = f"Duplicate search inputs detected ({len(search_inputs)}); render exactly one."
         # "exactly one search" is a hard rule for a detail tab (the collision we
         # saw); elsewhere a second search is only advisory.
-        (hard if page_type == "entity-detail-tab" else soft).append(msg)
+        add("hard" if page_type == "entity-detail-tab" else "soft", "page-chrome", msg)
 
     # --- 4. entity-detail-tab must NOT carry a list-report export toolbar ---
     if page_type == "entity-detail-tab":
@@ -128,12 +141,16 @@ def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[st
         if "pdf" in src and ("csv" in src or "excel" in src):
             report_chrome.append("pdf")
         if report_chrome:
-            hard.append("Detail-tab shows a list-report/export toolbar "
-                        f"({', '.join(sorted(set(report_chrome)))}); remove it on a detail tab.")
+            add("hard", "page-chrome",
+                "Detail-tab shows a list-report/export toolbar "
+                f"({', '.join(sorted(set(report_chrome)))}); remove it on a detail tab.")
 
     # --- 5. Table actually populated (not a single placeholder row) ---
     field_keys = []
+    data_section_id: Optional[str] = None
     for s in spec.sections:
+        if s.fields and data_section_id is None:
+            data_section_id = s.id
         for fl in s.fields[:2]:
             field_keys.append(_low(fl.name))
     row_count = 0
@@ -142,33 +159,67 @@ def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[st
             row_count = max(row_count, len(re.findall(re.escape(key) + r"\s*:", src)))
     if field_keys:
         if row_count <= 1:
-            hard.append("The list appears to contain 0–1 data rows; populate every group with realistic rows.")
+            add("hard", data_section_id,
+                "The list appears to contain 0–1 data rows; populate every group with realistic rows.")
         elif row_count < 8:
-            soft.append(f"Only ~{row_count} rows detected; add more so each group is populated.")
+            add("soft", data_section_id,
+                f"Only ~{row_count} rows detected; add more so each group is populated.")
 
-    # --- 6. Obvious placeholder data ---
+    # --- 6. Obvious placeholder data (page-global) ---
     for bad in ("lorem", "example.com"):
         if bad in src:
-            hard.append(f"Placeholder data '{bad}' present; use realistic domain data.")
+            add("hard", None, f"Placeholder data '{bad}' present; use realistic domain data.")
     for weak in ("john doe", "jane smith", "2023-", "foo bar"):
         if weak in src:
-            soft.append(f"Generic placeholder '{weak}' present; prefer realistic domain values.")
+            add("soft", None, f"Generic placeholder '{weak}' present; prefer realistic domain values.")
 
     # --- 7. Primary CTA should use the brand ACTION token ---
-    has_primary_action = any(_low(it.action) in ("add", "create")
-                             for s in spec.sections for it in s.interactions)
+    cta_section_id: Optional[str] = None
+    for s in spec.sections:
+        if any(_low(it.action) in ("add", "create") for it in s.interactions):
+            cta_section_id = s.id
+            break
+    has_primary_action = cta_section_id is not None
     token_names = {(_low(t.name)) for t in bundle.design_system.tokens}
     has_cta_token = any("cta" in n or "accent" in n for n in token_names)
     if has_primary_action and has_cta_token and "--cta" not in src and "accent" not in src:
-        soft.append("Primary action may not use the brand action color "
-                    "(the --cta/accent token is never referenced).")
+        add("soft", cta_section_id,
+            "Primary action may not use the brand action color "
+            "(the --cta/accent token is never referenced).")
 
-    # de-dup while preserving order
-    def _dedup(xs):
-        seen, out = set(), []
-        for x in xs:
-            if x not in seen:
-                seen.add(x); out.append(x)
-        return out
+    return findings
 
-    return {"hard": _dedup(hard), "soft": _dedup(soft)}
+
+def _dedup(xs: List[str]) -> List[str]:
+    seen, out = set(), []
+    for x in xs:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def lint_source(source: str, spec: ModuleSpec, bundle: ContextBundle) -> Dict[str, List[str]]:
+    """Gate view: {"hard": [...messages...], "soft": [...messages...]} (deduped).
+
+    Preserved verbatim for the critique gate — same messages, same ordering.
+    """
+    if not _low(source or "").strip():
+        return {"hard": [], "soft": []}
+    findings = _collect_findings(source, spec, bundle)
+    hard = _dedup([f["message"] for f in findings if f["level"] == "hard"])
+    soft = _dedup([f["message"] for f in findings if f["level"] == "soft"])
+    return {"hard": hard, "soft": soft}
+
+
+def lint_findings(source: str, spec: ModuleSpec, bundle: ContextBundle) -> List[Dict[str, Any]]:
+    """Agent view: the same findings as `lint_source`, but each keeps its
+    `level` and `section_id` so the agentic repair loop can route a fix to the
+    exact section it concerns. Deduped on (level, section_id, message)."""
+    seen, out = set(), []
+    for f in _collect_findings(source, spec, bundle):
+        key = (f["level"], f["section_id"], f["message"])
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out

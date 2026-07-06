@@ -38,6 +38,7 @@ from schemas.models import ModuleSpec, CoverageReport, ContextBundle, VERDICT_DI
 from stage4_html_generator import _resolve_llm, _call_llm
 from app_shell import resolve_active_group
 from section_tags import build_patch_block, apply_partial_merge, section_tag_instructions
+from agentic_repair import repair_with_lint, agentic_enabled
 from vision_edit import vision_prompt_block, flatten_for_openai, flatten_for_anthropic
 from api_field_contract import build_api_ui_contract_block
 from repo_component_inventory import (
@@ -896,6 +897,23 @@ def generate_jsx_preview(
                         log.append(f"[stage4-jsx] merged targeted section(s): {', '.join(merged_ids)}")
                 except Exception as merge_err:  # noqa: BLE001
                     log.append(f"[stage4-jsx] section merge skipped: {merge_err}")
+            # Agentic in-loop repair: on the FIRST (from-scratch) draft, run the
+            # deterministic linter as a tool and fix the offending section(s)
+            # immediately — before the expensive vision-critique gate. Skipped on
+            # patch/critique re-entry (that loop already carries feedback) and
+            # opt-out via MODGEN_AGENTIC_LINT=0.
+            elif agentic_enabled():
+                repair_cfg = _resolve_llm(provider, openai_model, stage="editor") or llm_cfg
+                try:
+                    code = repair_with_lint(
+                        code, spec, bundle,
+                        call_llm=_call_llm,
+                        llm_cfg=repair_cfg,
+                        global_system_prompt=system,
+                        log=log,
+                    )
+                except Exception as agent_err:  # noqa: BLE001
+                    log.append(f"[stage4-jsx] agentic lint-repair skipped: {agent_err}")
             if use_repo and inventory:
                 code = _apply_repo_enforcement(
                     code, inventory, page_path, log,
