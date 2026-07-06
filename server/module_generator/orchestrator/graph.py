@@ -216,15 +216,59 @@ def gate_node(state: PipelineState) -> dict:
 
 
 def generate_node(state: PipelineState) -> dict:
-    """Stage 4 — HTML Preview Generator (MVP).
+    """Stage 4 — Code Generator, with HTML-preview as an explicit fallback.
 
-    Calls an LLM to produce a self-contained preview/index.html for the
-    planned module. This is the primary MVP path — no workspace, no OpenHands.
-    The full code-gen path (code_generator.py) is preserved for Phase B.
+    Tries the *real* path first: generate_module() drives an OpenHands agent
+    inside a live git workspace cloned from the host repo, wiring actual API
+    calls into actual components (this is what makes buttons/rows/filters
+    real instead of decorative). Only if that path genuinely cannot run —
+    the openhands-sdk/openhands-tools packages aren't installed, or no
+    ANTHROPIC_API_KEY/OPENAI_API_KEY is set — does this fall back to the
+    static HTML mockup (generate_html_preview), and it says so explicitly in
+    the log rather than silently downgrading.
     """
     bundle = context_bundle_from_dict(state["context_bundle"])
     spec = module_spec_from_dict(state["module_spec"])
     coverage = coverage_report_from_dict(state["coverage_report"])
+
+    workspace_path = state.get("workspace_path") or os.path.join(state["out_dir"], "workspace")
+
+    code_result = generate_module(
+        spec, coverage, bundle.repo, bundle.design_system,
+        workspace_path=workspace_path,
+        source_repo_path=state["repo_path"],
+        provider=state.get("llm_provider", "auto"),
+        openai_model=state.get("openai_model", "gpt-4o"),
+    )
+
+    if code_result["status"] == "generated":
+        log_lines = list(code_result["log"])
+        log_lines.append("[stage4] real code generated in a live workspace — "
+                          "wired to the host repo and its API helpers, no static mockup produced.")
+        try:
+            run_id = os.path.basename(state["out_dir"])
+            entry = record_generation(state["out_dir"], run_id,
+                                      meta={"source": "initial", "status": "generated"})
+            log_lines.append(f"[stage4] saved generation v{entry['version']}.")
+        except Exception as e:  # noqa: BLE001
+            log_lines.append(f"[stage4] could not record generation history: {e}")
+
+        return {
+            "generation": code_result,
+            "workspace_path": code_result["workspace_path"],
+            "base_commit": code_result["base_commit"],
+            "current_stage": "validate",
+            "status": "generated",
+            "log": _log(state, "\n".join(log_lines)),
+        }
+
+    # Real generation genuinely unavailable (SDK missing / no key) or it hit an
+    # error mid-run — fall back to the static preview, but be loud about why.
+    reason = code_result.get("error", "unknown reason")
+    fallback_note = (f"[stage4] real code generation unavailable ({reason}) — "
+                     "falling back to a static HTML preview. Install openhands-sdk / "
+                     "openhands-tools and set ANTHROPIC_API_KEY or OPENAI_API_KEY to "
+                     "enable real, wired generation.")
 
     result = generate_html_preview(
         spec, coverage, bundle,
@@ -237,8 +281,7 @@ def generate_node(state: PipelineState) -> dict:
     html_statuses = ("html_generated", "html_fallback")
     status_val = "done" if result["status"] in html_statuses else "error"
 
-    # Snapshot this generation as version 1 in the per-job history.
-    log_lines = list(result["log"])
+    log_lines = [fallback_note] + list(result["log"])
     if result["status"] in html_statuses:
         try:
             run_id = os.path.basename(state["out_dir"])
