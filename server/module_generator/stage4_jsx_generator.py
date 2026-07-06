@@ -29,7 +29,7 @@ import shutil
 import zipfile
 import tempfile
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Set
 
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[0]))
@@ -40,6 +40,15 @@ from app_shell import resolve_active_group
 from section_tags import build_patch_block, apply_partial_merge, section_tag_instructions
 from vision_edit import vision_prompt_block, flatten_for_openai, flatten_for_anthropic
 from api_field_contract import build_api_ui_contract_block
+from repo_component_inventory import (
+    repo_inventory_enabled, build_component_inventory, suggest_page_path,
+    pick_reference_page_source, format_allowlist_prompt, inventory_to_dict,
+)
+from repo_preview_runtime import build_repo_preview_block, preview_component_names
+from jsx_component_enforcer import (
+    enforce_component_policy, analyze_violations, format_repair_prompt,
+    extract_used_components,
+)
 
 from dataclasses import asdict, is_dataclass
 
@@ -210,6 +219,25 @@ Respond with ONLY the raw JSX/JavaScript for the file. No markdown fences, no
 prose, no explanation.
 """
 
+REPO_SYSTEM_PROMPT = """\
+You are a senior React engineer adding ONE new page to an EXISTING codebase.
+
+HARD RULES:
+1. Output ONE file with `export default function Page` (or `export default Page`).
+2. Use ONLY React components from the REPO ALLOW-LIST in the user message.
+   - If no allow-listed component fits, use plain HTML (<div>, <button>, <span>).
+   - NEVER invent component names. NEVER import MUI, antd, reactstrap, or @design-system.
+3. Do NOT render app shell chrome (Sidebar, TopBar, Layout, Navbar) — the layout
+   wraps your Page automatically. Page returns BODY content only.
+4. Put imports at the top (they will be rewritten to real paths — use correct names).
+5. MOCK data only — at least 12 realistic rows. No fetch/axios.
+6. Section markers: {/* SECTION: <id> */} ... {/* END SECTION: <id> */}
+
+Respond with ONLY raw JSX/JS — no markdown fences.
+"""
+
+MAX_REPO_REPAIR = int(os.environ.get("MODGEN_REPO_REPAIR", "2"))
+
 
 def _clarification_block(clar: Dict[str, Any], api_faithful: bool = False) -> str:
     if not clar and not api_faithful:
@@ -296,7 +324,9 @@ def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: Conte
                        prior_code: Optional[str] = None,
                        llm_stage: str = "generator",
                        vision_block: str = "",
-                       api_contract_block: str = "") -> str:
+                       api_contract_block: str = "",
+                       repo_allowlist_block: str = "",
+                       repo_reference_block: str = "") -> str:
     # Wired vs mock (informational only — no live calls are made).
     allowed, mocked = [], []
     for m in coverage.mappings:
@@ -362,20 +392,13 @@ def _build_user_prompt(spec: ModuleSpec, coverage: CoverageReport, bundle: Conte
             "or rule just because the spec under-specifies it.\n"
         )
 
-    return f"""\
-Build the new page as a React component, indistinguishable from the app's pages.
-
-{raw_block}
-{clar_block}
-
-{page_type_block}
-{regen_block}
-
-{patch_block}
-{vision_block}
-{api_contract_block}
-{tag_block}
-=== DESIGN-SYSTEM PRIMITIVES available (import from '@design-system') ===
+    repo_mode = bool(repo_allowlist_block)
+    if repo_mode:
+        ds_block = ""
+        if not repo_reference_block and example_ref:
+            ds_block = example_ref
+    else:
+        ds_block = f"""=== DESIGN-SYSTEM PRIMITIVES available (import from '@design-system') ===
 Component names: {", ".join(names)}
 
 Usage docs (authoritative — follow these props/variants):
@@ -384,11 +407,16 @@ Usage docs (authoritative — follow these props/variants):
 === SHELL KIT (import from '@design-system/shell') ===
 {SHELL_KIT_CHEATSHEET}
 
-{example_ref}
-=== PAGE TO BUILD (spec) ===
-{json.dumps(spec_payload, indent=2)}
+{example_ref}"""
 
-Assembly:
+    assembly_repo = """Assembly (REPO mode):
+1. `Page` returns BODY only — no Sidebar/TopBar/Layout (provided by app shell).
+2. Use ONLY allow-listed repo components; plain HTML if nothing fits.
+3. Mirror the reference page's structure and reuse patterns from its imports.
+4. Mock data with realistic domain values; section `fields` are columns/inputs.
+5. Implement interactions client-side via useState."""
+
+    assembly_ds = """Assembly:
 1. `Page` returns the page BODY only (do NOT render a Sidebar/TopBar/logo/logout —
    the app shell is provided around your component automatically). Start the body
    with <PageHeader …/>. Obey the PAGE-TYPE RULES above: an entity-detail-tab
@@ -411,7 +439,28 @@ Assembly:
 4. Use the brand ACTION color token (e.g. --cta) for the primary action button
    (e.g. "Add Task") — do NOT make the primary CTA blue.
 5. Status/priority vocabularies, tabs, and columns come from the REQUIREMENTS —
-   never copy them from the structure-reference screen of a different feature.
+   never copy them from the structure-reference screen of a different feature."""
+
+    return f"""\
+Build the new page as a React component, indistinguishable from the app's pages.
+
+{raw_block}
+{clar_block}
+
+{page_type_block}
+{regen_block}
+
+{patch_block}
+{vision_block}
+{api_contract_block}
+{repo_allowlist_block}
+{repo_reference_block}
+{tag_block}
+{ds_block}
+=== PAGE TO BUILD (spec) ===
+{json.dumps(spec_payload, indent=2)}
+
+{assembly_repo if repo_mode else assembly_ds}
 
 Output: raw JSX only, no markdown.
 """
@@ -527,7 +576,7 @@ _BABEL_CDN = "https://unpkg.com/@babel/standalone@7.25.6/babel.min.js"
 
 def _build_harness(preview_code: str, namespace: str, names: List[str],
                    active_group: str, title: str,
-                   hrefs: Dict[str, Any]) -> str:
+                   hrefs: Dict[str, Any], repo_src: str = "") -> str:
     styles_link = f'<link rel="stylesheet" href="{hrefs["styles"]}">' if hrefs.get("styles") else ""
     bundle_script = f'<script src="{hrefs["bundle"]}"></script>' if hrefs.get("bundle") else ""
 
@@ -536,6 +585,7 @@ def _build_harness(preview_code: str, namespace: str, names: List[str],
     # correctly — the precompiled bundle's shell copy renders a broken icon.
     shell_src = hrefs.get("shell_src") or ""
     shell_block = f"(function() {{\n{shell_src}\n}})();\n" if shell_src else ""
+    repo_block = f"{repo_src}\n" if repo_src else ""
 
     # Destructure every known primitive from the DS global + the shell kit.
     prim_destructure = ", ".join(names) if names else ""
@@ -570,7 +620,7 @@ def _build_harness(preview_code: str, namespace: str, names: List[str],
 {bundle_script}
 <script src="{_BABEL_CDN}"></script>
 <script type="text/babel" data-presets="react">
-{shell_block}
+{shell_block}{repo_block}
 const DS = window.{namespace} || {{}};
 const C3 = window.Connect360 || {{}};
 const {{ useState, useEffect, useMemo, useRef, useCallback }} = React;
@@ -617,8 +667,19 @@ ReactDOM.createRoot(document.getElementById("root")).render(<Root />);
 </html>"""
 
 
-def _deliverable_header(spec: ModuleSpec, namespace: str) -> str:
+def _deliverable_header(spec: ModuleSpec, namespace: str, repo_mode: bool = False) -> str:
     route = spec.routes[0].path if spec.routes else "/module"
+    if repo_mode:
+        return (
+            "/*\n"
+            f" * {spec.module_name} — generated React page (repo-native components).\n"
+            f" * Route (suggested): {route}\n"
+            " *\n"
+            " * Imports rebuilt from the repo component inventory. Only allow-listed\n"
+            " * components are referenced; unknown tags were neutralized at generation.\n"
+            " * Data is MOCK only (no live API calls in preview).\n"
+            " */\n"
+        )
     return (
         "/*\n"
         f" * {spec.module_name} — generated React page (design-system-faithful).\n"
@@ -630,6 +691,86 @@ def _deliverable_header(spec: ModuleSpec, namespace: str) -> str:
         " * adjust these to your real package paths when integrating.\n"
         " */\n"
     )
+
+
+def _repair_repo_components(
+    code: str,
+    violations: Set[str],
+    allowlist: Dict[str, Any],
+    page_path: str,
+    system_prompt: str,
+    provider_name: str,
+    model: str,
+    api_key: str,
+    cfg: Any,
+) -> str:
+    """One LLM repair attempt for component violations."""
+    repair_prompt = (
+        format_repair_prompt(violations, allowlist)
+        + "\n--- CURRENT FILE ---\n"
+        + code[:14000]
+        + "\n--- END FILE ---\n"
+    )
+    raw = _call_llm(
+        system_prompt, repair_prompt, provider_name, model, api_key,
+        cfg=cfg, temperature=0.2, stage="editor",
+    )
+    return _clean_code_fences(raw)
+
+
+def _apply_repo_enforcement(
+    code: str,
+    inventory: Dict[str, Any],
+    page_path: str,
+    log: List[str],
+    *,
+    repo_root: Optional[str] = None,
+    llm_cfg: Optional[tuple] = None,
+    system_prompt: str = REPO_SYSTEM_PROMPT,
+) -> str:
+    """Verify → bounded repair → neutralize → rebuild imports."""
+    out = code
+    for attempt in range(MAX_REPO_REPAIR + 1):
+        report = analyze_violations(out, inventory)
+        if not report.violations:
+            if attempt:
+                log.append(f"[repo-enforce] clean after repair attempt {attempt}")
+            break
+        log.append(f"[repo-enforce] violations ({report.summary()})")
+        if attempt < MAX_REPO_REPAIR and llm_cfg:
+            provider_name, model, api_key, cfg = llm_cfg
+            try:
+                out = _repair_repo_components(
+                    out, report.violations, inventory, page_path,
+                    system_prompt, provider_name, model, api_key, cfg,
+                )
+                continue
+            except Exception as e:  # noqa: BLE001
+                log.append(f"[repo-enforce] repair LLM failed: {e}")
+        out, final = enforce_component_policy(
+            out, inventory, page_path, neutralize=True, repo_root=repo_root,
+        )
+        if final.violations:
+            log.append(f"[repo-enforce] neutralized remaining: {final.summary()}")
+        else:
+            log.append("[repo-enforce] all components resolved after neutralize + import rebuild")
+        break
+    else:
+        out, _ = enforce_component_policy(
+            out, inventory, page_path, neutralize=True, repo_root=repo_root,
+        )
+    # Final pass: rebuild imports (no neutralize if already clean).
+    final_report = analyze_violations(out, inventory)
+    if not final_report.violations:
+        out, _ = enforce_component_policy(
+            out, inventory, page_path, neutralize=False, repo_root=repo_root,
+        )
+    used = sorted(extract_used_components(out))
+    log.append(
+        f"[repo-enforce] {len(used)} repo component(s), imports → {page_path}"
+        + (f" ({', '.join(used[:8])}{'…' if len(used) > 8 else ''})" if used else "")
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -671,8 +812,33 @@ def generate_jsx_preview(
     manifest = _read_manifest(ds_root)
     namespace = manifest.get("namespace") or "OccamsDesignSystem"
     names = _component_names(manifest)
-    log.append(f"[stage4-jsx] DS root: {ds_root} | namespace={namespace} | "
-               f"{len(names)} components")
+
+    use_repo = repo_inventory_enabled(bundle)
+    inventory: Dict[str, Any] = {}
+    page_path = suggest_page_path(spec, bundle)
+    repo_allowlist_block = ""
+    repo_reference_block = ""
+    if use_repo:
+        inventory = build_component_inventory(bundle)
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        inv_path = Path(out_dir) / "repo_component_inventory.json"
+        inv_path.write_text(json.dumps({
+            "page_path": page_path,
+            "count": len(inventory),
+            "components": inventory_to_dict(inventory),
+        }, indent=2))
+        repo_allowlist_block = format_allowlist_prompt(inventory)
+        ref = pick_reference_page_source(bundle, clarification)
+        if ref:
+            repo_reference_block = (
+                f"=== REPO REFERENCE PAGE — mirror structure/imports: '{ref['name']}' ===\n"
+                f"Source file: {ref['file']}\n"
+                f"{ref['source']}\n"
+            )
+        log.append(f"[stage4-jsx] repo component mode ON — {len(inventory)} allow-listed components")
+    else:
+        log.append(f"[stage4-jsx] DS root: {ds_root} | namespace={namespace} | "
+                   f"{len(names)} components")
 
     llm_cfg = _resolve_llm(provider, openai_model, stage=llm_stage)
     if llm_cfg is None:
@@ -703,7 +869,10 @@ def generate_jsx_preview(
                                               clarification, feedback, variation,
                                               prior_code=prior_code, llm_stage=llm_stage,
                                               vision_block=vision_block,
-                                              api_contract_block=api_block)
+                                              api_contract_block=api_block,
+                                              repo_allowlist_block=repo_allowlist_block,
+                                              repo_reference_block=repo_reference_block)
+            system = REPO_SYSTEM_PROMPT if use_repo else SYSTEM_PROMPT
             if prior_code:
                 temperature = 0.2
             elif (feedback or variation):
@@ -713,7 +882,7 @@ def generate_jsx_preview(
             oai_imgs, oai_mts = flatten_for_openai(vision_images) if vision_images else ([], [])
             anthropic_imgs = flatten_for_anthropic(vision_images) if vision_images else None
             raw = _call_llm(
-                SYSTEM_PROMPT, user_prompt, provider_name, model, api_key,
+                system, user_prompt, provider_name, model, api_key,
                 cfg=cfg, temperature=temperature, stage=llm_stage,
                 images=oai_imgs or None,
                 image_types=oai_mts or None,
@@ -727,13 +896,21 @@ def generate_jsx_preview(
                         log.append(f"[stage4-jsx] merged targeted section(s): {', '.join(merged_ids)}")
                 except Exception as merge_err:  # noqa: BLE001
                     log.append(f"[stage4-jsx] section merge skipped: {merge_err}")
+            if use_repo and inventory:
+                code = _apply_repo_enforcement(
+                    code, inventory, page_path, log,
+                    repo_root=bundle.repo.root,
+                    llm_cfg=llm_cfg,
+                )
         except Exception as e:  # noqa: BLE001
             log.append(f"[stage4-jsx] LLM call failed: {e} — writing fallback.")
             code = _fallback_component(spec)
             llm_cfg = None
 
     # Deliverable file (clean, with imports).
-    Path(jsx_path).write_text(_deliverable_header(spec, namespace) + code, encoding="utf-8")
+    Path(jsx_path).write_text(
+        _deliverable_header(spec, namespace, repo_mode=use_repo) + code, encoding="utf-8"
+    )
 
     # Preview harness (imports stripped → globals).
     preview_code = _to_preview_code(code)
@@ -747,8 +924,18 @@ def generate_jsx_preview(
     hrefs = _copy_ds_runtime(ds_root, preview_dir, manifest)
     if not hrefs.get("bundle"):
         log.append("[stage4-jsx] WARNING: _ds_bundle.js not found — components will not render.")
+    repo_src = ""
+    if use_repo and inventory and bundle.repo.root:
+        repo_src = build_repo_preview_block(code, inventory, bundle.repo.root)
+        inlined = preview_component_names(code, inventory)
+        if inlined:
+            log.append(f"[stage4-jsx] preview inlines {len(inlined)} repo component(s): "
+                       f"{', '.join(inlined)}")
+        elif extract_used_components(code):
+            log.append("[stage4-jsx] WARNING: page uses repo components but none could be inlined "
+                         "for preview — check repo extract path.")
     harness = _build_harness(preview_code, namespace, names, active_group,
-                             spec.module_name, hrefs)
+                             spec.module_name, hrefs, repo_src=repo_src)
     Path(preview_path).write_text(harness, encoding="utf-8")
 
     status = "jsx_generated" if llm_cfg is not None else "jsx_fallback"
