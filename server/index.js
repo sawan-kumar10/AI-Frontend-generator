@@ -112,8 +112,38 @@ function readBody(req) {
 // job calls to the orchestrator so there is no CORS / second-port dance.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Resolve which Python interpreter to spawn.
+//
+// Hardcoding 'python3' breaks on Windows: python.org / venv installs there
+// only ever produce python.exe, never python3.exe, so `spawn('python3', ...)`
+// either fails outright (ENOENT) or — worse — silently resolves to some other
+// python3 on PATH (e.g. a Microsoft Store app-execution-alias stub, or a
+// completely separate install) that was never `pip install -r requirements.txt`'d
+// into. That second case is the sneaky one: Stage 1-3 (stdlib + urllib only)
+// still work fine, so the app *looks* healthy, and only Stage 4's
+// openhands-sdk import silently fails — exactly the "openhands-sdk not
+// installed" symptom, even though you definitely ran the install.
+//
+// Fix: prefer the *activated venv's own interpreter* (Python sets VIRTUAL_ENV
+// when a venv is active) so we guarantee it's the same environment the
+// requirements were installed into. Fall back to 'python3', then 'python'.
+function resolvePythonExecutable() {
+  const venv = process.env.VIRTUAL_ENV;
+  if (venv) {
+    const candidate = process.platform === 'win32'
+      ? path.join(venv, 'Scripts', 'python.exe')
+      : path.join(venv, 'bin', 'python');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+const PYTHON_BIN = resolvePythonExecutable();
+
 function startOrchestrator() {
-  const proc = spawn('python3', ['orchestrator/server.py'], {
+  console.log(`[orchestrator] launching with interpreter: ${PYTHON_BIN}`);
+  const proc = spawn(PYTHON_BIN, ['orchestrator/server.py'], {
     cwd: PY_PROJECT_DIR,
     env: {
       ...process.env,
